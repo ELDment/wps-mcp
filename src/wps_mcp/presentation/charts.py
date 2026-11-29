@@ -12,13 +12,13 @@ from pydantic import Field, model_validator
 from wps_mcp.common.charts import CHART_TYPES
 from wps_mcp.common.colors import RgbColor, hex_to_int
 from wps_mcp.errors import NativeError, native_errors
-from wps_mcp.models import DocumentInput, InputModel, JsonObject, NativeObject
+from wps_mcp.models import InputModel, JsonObject, NativeObject
 from wps_mcp.native.objects import capabilities_for, read_collection
 from wps_mcp.native.runtime import get_session
 from wps_mcp.native.state import temporary_attributes
 from wps_mcp.presentation.access import get_shape
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.models import ShapeInput
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 logger = logging.getLogger(__name__)
@@ -59,10 +59,9 @@ class ChartSeriesInput(InputModel):
     values: list[float] = Field(min_length=1)
 
 
-class AddChartInput(DocumentInput):
+class AddChartInput(SlideTargetInput):
     """Create a chart with dimensions in points."""
 
-    slide_index: int = Field(ge=1)
     chart_type: int | str = "column"
     left: float = 50.0
     top: float = 50.0
@@ -257,11 +256,9 @@ def _resolve_chart_type(chart_type: str | int) -> int:
     return CHART_TYPES[key]
 
 
-def _get_chart_shape(
-    params: ChartInput, *, navigate: bool = True
-) -> NativeObject:
+def _get_chart_shape(params: ChartInput) -> NativeObject:
     """Resolve the selected document, slide and required chart shape."""
-    shape = get_shape(params, navigate=navigate)
+    shape = get_shape(params)
     if not shape.HasChart:
         raise ValueError(f"Shape '{shape.Name}' is not a chart")
     return shape
@@ -385,9 +382,8 @@ def add_chart(params: AddChartInput) -> JsonObject:
     XlChartType integer. All positions and sizes are in points (72
     points = 1 inch).
     """
-    goto_slide(params.slide_index)
     pres = get_session("wpp").get_document(params.document)
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     type_int = _resolve_chart_type(params.chart_type)
     chart_shape = slide.Shapes.AddChart2(
         -1, type_int, params.left, params.top, params.width, params.height
@@ -429,10 +425,9 @@ def set_chart_data(params: SetChartDataInput) -> JsonObject:
     Example series:
         [{"name": "Revenue", "values": [100, 200, 150, 300]}]
     """
-    shape = _get_chart_shape(params, navigate=False)
+    shape = _get_chart_shape(params)
     chart = shape.Chart
     capabilities_for(chart).require("chart_workbook")
-    goto_slide(params.slide_index)
     with chart_workbook(chart) as workbook:
         worksheet = workbook.Worksheets(1)
         _validate_chart_layout(
@@ -482,7 +477,7 @@ def get_chart_data(params: GetChartDataInput) -> JsonObject:
     editor. macOS reads cached labels and returns null for series names;
     new chart labels may be empty until WPS initializes them.
     """
-    shape = _get_chart_shape(params, navigate=False)
+    shape = _get_chart_shape(params)
     chart = shape.Chart
     if capabilities_for(chart).allows("chart_workbook"):
         with chart_workbook(chart):

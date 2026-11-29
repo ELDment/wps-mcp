@@ -9,10 +9,12 @@ from contextlib import contextmanager
 from typing import ParamSpec, Protocol, TypeVar
 
 from wps_mcp.errors import WpsError
-from wps_mcp.models import Component, JsonObject, NativeObject
+from wps_mcp.models import Component, InputModel, JsonObject, NativeObject
 from wps_mcp.native.components import SPECS, ComponentSpec
-from wps_mcp.native.context import CALL_DOCUMENT
+from wps_mcp.native.context import CALL_DOCUMENT, CALL_OPERATION
 from wps_mcp.native.selection import document_key, select_document
+from wps_mcp.native.slide_order import SlideOrders
+from wps_mcp.native.state import ensure_plain_result
 
 logger = logging.getLogger(__name__)
 P = ParamSpec("P")
@@ -53,6 +55,25 @@ class LocalSession(ABC):
         self.spec = SPECS[component]
         self.application: NativeObject | None = None
         self.target_name: str | None = None
+        self._slide_orders = SlideOrders() if component == "wpp" else None
+
+    def _run_native(
+        self, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        """Check observed slide identities inside the native call's scope."""
+        operation = CALL_OPERATION.get()
+        if (
+            self._slide_orders is not None
+            and operation
+            and args
+            and isinstance(args[0], InputModel)
+        ):
+            result = self._slide_orders.run(
+                self, operation, args[0], lambda: function(*args, **kwargs)
+            )
+        else:
+            result = function(*args, **kwargs)
+        return ensure_plain_result(result)
 
     @property
     @abstractmethod
@@ -146,3 +167,10 @@ class LocalSession(ABC):
                         raise WpsError(
                             "Could not restore the previous window"
                         ) from error
+
+    def close_presentation(
+        self, document: NativeObject, verify_closed: Callable[[], None]
+    ) -> None:
+        """Close the presentation once and confirm its removal."""
+        document.Close()
+        verify_closed()

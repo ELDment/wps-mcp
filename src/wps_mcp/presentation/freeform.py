@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from wps_mcp.models import DocumentInput, InputModel, JsonObject, NativeObject
+from wps_mcp.models import InputModel, JsonObject, NativeObject
 from wps_mcp.native.objects import capabilities_for, is_optional_member_error
 from wps_mcp.native.runtime import get_session
 from wps_mcp.presentation.constants import (
@@ -16,8 +16,8 @@ from wps_mcp.presentation.constants import (
     SEGMENT_TYPE_MAP,
     SEGMENT_TYPE_NAMES,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.lookup import resolve_shape
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 EditingType = Literal["auto", "corner", "smooth", "symmetric"]
@@ -64,10 +64,9 @@ class NodeSpec(InputModel):
         return arguments
 
 
-class BuildFreeformInput(DocumentInput):
+class BuildFreeformInput(SlideTargetInput):
     """Build a path from a starting point and measured segments."""
 
-    slide_index: int = Field(ge=1)
     start_x: float
     start_y: float
     start_editing_type: Literal["auto", "corner"] = "corner"
@@ -76,10 +75,9 @@ class BuildFreeformInput(DocumentInput):
     shape_name: str | None = Field(default=None, min_length=1)
 
 
-class GetShapeNodesInput(DocumentInput):
+class GetShapeNodesInput(SlideTargetInput):
     """Select an existing freeform by name or one-based shape index."""
 
-    slide_index: int = Field(ge=1)
     shape_name: str | None = Field(default=None, min_length=1)
     shape_index: int | None = Field(default=None, ge=1)
 
@@ -134,7 +132,7 @@ def resolve_freeform(
     node_index: int | None = None,
 ) -> NativeObject:
     """Resolve a freeform and validate its node before editing."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     reference = (
         params.shape_name
         if params.shape_name is not None
@@ -161,18 +159,16 @@ def build_freeform(params: BuildFreeformInput) -> JsonObject:
     straight segment back to the starting point.
     """
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     if not capabilities_for(slide).allows("freeform_builder"):
         if any(node.segment_type != "line" for node in params.nodes):
             capabilities_for(slide).require("freeform_builder")
-        goto_slide(params.slide_index)
         points = [[params.start_x, params.start_y]]
         points.extend([node.x1, node.y1] for node in params.nodes)
         if params.close_path and points[-1] != points[0]:
             points.append(points[0])
         shape = slide.Shapes.AddPolyline(points)
     else:
-        goto_slide(params.slide_index)
         builder = slide.Shapes.BuildFreeform(
             EDITING_TYPE_MAP[params.start_editing_type],
             params.start_x,
@@ -252,7 +248,6 @@ def get_shape_nodes(params: GetShapeNodesInput) -> JsonObject:
 def set_node_position(params: SetNodePositionInput) -> JsonObject:
     """Move a node and any linked smooth-mode control points."""
     shape = resolve_freeform(params, params.node_index)
-    goto_slide(params.slide_index)
     shape.Nodes.SetPosition(params.node_index, params.x, params.y)
     vertex = shape.Vertices[params.node_index - 1]
     return {
@@ -268,7 +263,6 @@ def set_node_position(params: SetNodePositionInput) -> JsonObject:
 def insert_node(params: InsertNodeInput) -> JsonObject:
     """Insert a segment and shift subsequent node indices."""
     shape = resolve_freeform(params, params.after_index)
-    goto_slide(params.slide_index)
     shape.Nodes.Insert(params.after_index, *params.native_arguments())
     return {
         "success": True,
@@ -286,7 +280,6 @@ def insert_node(params: InsertNodeInput) -> JsonObject:
 def delete_node(params: DeleteNodeInput) -> JsonObject:
     """Delete a node's segment or a control point's curve."""
     shape = resolve_freeform(params, params.node_index)
-    goto_slide(params.slide_index)
     shape.Nodes.Delete(params.node_index)
     return {
         "success": True,
@@ -299,7 +292,6 @@ def delete_node(params: DeleteNodeInput) -> JsonObject:
 def set_node_editing_type(params: SetNodeEditingTypeInput) -> JsonObject:
     """Set node editing mode, allowing control points to reposition."""
     shape = resolve_freeform(params, params.node_index)
-    goto_slide(params.slide_index)
     shape.Nodes.SetEditingType(
         params.node_index, EDITING_TYPE_MAP[params.editing_type]
     )
@@ -327,7 +319,6 @@ def set_node_editing_type(params: SetNodeEditingTypeInput) -> JsonObject:
 def set_segment_type(params: SetSegmentTypeInput) -> JsonObject:
     """Set the next segment type, allowing control points to change."""
     shape = resolve_freeform(params, params.node_index)
-    goto_slide(params.slide_index)
     old_count = shape.Nodes.Count
     shape.Nodes.SetSegmentType(
         params.node_index, SEGMENT_TYPE_MAP[params.segment_type]

@@ -17,30 +17,31 @@ from wps_mcp.errors import (
     UnknownOutcomeError,
     WpsUnavailableError,
 )
-from wps_mcp.models import DocumentInput, JsonObject, NativeObject
+from wps_mcp.models import JsonObject, NativeObject
 from wps_mcp.native.files import temporary_directory
 from wps_mcp.native.objects import is_optional_member_error, optional_property
 from wps_mcp.native.runtime import get_session
 from wps_mcp.native.state import temporary_attributes
 from wps_mcp.presentation import assets
+from wps_mcp.presentation.access import get_shape
 from wps_mcp.presentation.constants import (
     ICON_PACKAGE_BASE,
     MSO_FALSE,
     MSO_LINKED_PICTURE,
     MSO_PICTURE,
+    MSO_TRI_STATE_MIXED,
     MSO_TRUE,
     PICTURE_COLOR_TYPE_MAP,
     PICTURE_COLOR_TYPE_NAMES,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.formatting import resolve_color
-from wps_mcp.presentation.shapes.lookup import resolve_shape as _get_shape
-from wps_mcp.presentation.shapes.models import ShapeReference
+from wps_mcp.presentation.shapes.models import ShapeInput, ShapeReference
 from wps_mcp.presentation.shapes.types import SHAPE_NAME_MAP
 from wps_mcp.presentation.shapes.z_order import (
     ZORDER_FIELD_DESCRIPTION,
     place_in_zorder,
 )
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 logger = logging.getLogger(__name__)
@@ -114,16 +115,29 @@ def _insert_picture(
         return _picture_result(slide, picture, zorder)
 
 
-class CropPictureInput(DocumentInput):
-    """Input for cropping a picture shape."""
+class PictureInput(ShapeInput):
+    """Select a picture by its containing slide and shape reference."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_name_or_index: ShapeReference = Field(
         ...,
         description=(
             "Shape name, group path, or 1-based index; prefer a stable name."
         ),
     )
+
+    def resolve_picture(self) -> NativeObject:
+        """Resolve an embedded or linked picture in the selected document."""
+        shape = get_shape(self)
+        if shape.Type not in (MSO_LINKED_PICTURE, MSO_PICTURE):
+            raise ValueError(
+                f"Shape '{shape.Name}' is not a picture (type={shape.Type})"
+            )
+        return shape
+
+
+class CropPictureInput(PictureInput):
+    """Input for cropping a picture shape."""
+
     crop_left: float | None = Field(
         default=None,
         description="Crop from left in points (original image coordinates)",
@@ -188,16 +202,9 @@ class CropPictureInput(DocumentInput):
         return self
 
 
-class SetPictureFormatInput(DocumentInput):
+class SetPictureFormatInput(PictureInput):
     """Adjust brightness, contrast, color and picture transparency."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
-    shape_name_or_index: ShapeReference = Field(
-        ...,
-        description=(
-            "Shape name, group path, or 1-based index; prefer a stable name."
-        ),
-    )
     brightness: float | None = Field(
         default=None,
         ge=0.0,
@@ -253,10 +260,9 @@ class SetPictureFormatInput(DocumentInput):
         return self
 
 
-class AddPictureFromUrlInput(DocumentInput):
+class AddPictureFromUrlInput(SlideTargetInput):
     """Input for adding a picture from a URL."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     url: str = Field(..., description="URL of the image to download")
     left: float = Field(default=100, description="Left position in points")
     top: float = Field(default=100, description="Top position in points")
@@ -295,10 +301,9 @@ class AddPictureFromUrlInput(DocumentInput):
         return self
 
 
-class AddSvgIconInput(DocumentInput):
+class AddSvgIconInput(SlideTargetInput):
     """Input for adding a Material Symbols icon as SVG image."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     icon_name: str = Field(
         ...,
         description="Material icon name, such as home or arrow_forward.",
@@ -340,14 +345,7 @@ class AddSvgIconInput(DocumentInput):
 )
 def crop_picture(params: CropPictureInput) -> JsonObject:
     """Crop a picture shape — rectangular trim and/or crop-to-shape."""
-    goto_slide(params.slide_index)
-    pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
-    shape = _get_shape(slide, params.shape_name_or_index)
-    if shape.Type not in (MSO_LINKED_PICTURE, MSO_PICTURE):
-        raise ValueError(
-            f"Shape '{shape.Name}' is not a picture (type={shape.Type})"
-        )
+    shape = params.resolve_picture()
     auto_shape_int = None
     if params.crop_shape is not None:
         if isinstance(params.crop_shape, str):
@@ -455,14 +453,7 @@ def crop_picture(params: CropPictureInput) -> JsonObject:
 )
 def set_picture_format(params: SetPictureFormatInput) -> JsonObject:
     """Apply picture brightness, contrast, color and transparency."""
-    goto_slide(params.slide_index)
-    pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
-    shape = _get_shape(slide, params.shape_name_or_index)
-    if shape.Type not in (MSO_LINKED_PICTURE, MSO_PICTURE):
-        raise ValueError(
-            f"Shape '{shape.Name}' is not a picture (type={shape.Type})"
-        )
+    shape = params.resolve_picture()
     pf = shape.PictureFormat
     if params.brightness is not None:
         pf.Brightness = params.brightness
@@ -478,7 +469,13 @@ def set_picture_format(params: SetPictureFormatInput) -> JsonObject:
         pf.TransparentBackground = (
             MSO_TRUE if params.transparent_background else MSO_FALSE
         )
-    transparency = optional_property(pf, "TransparencyColor")
+    background = pf.TransparentBackground
+    # WPP has no readable transparency color in the mixed state.
+    transparency = (
+        None
+        if background == MSO_TRI_STATE_MIXED
+        else optional_property(pf, "TransparencyColor")
+    )
     cur_color_type = pf.ColorType
     color_type_name = PICTURE_COLOR_TYPE_NAMES.get(cur_color_type, "unknown")
     result = {
@@ -488,7 +485,9 @@ def set_picture_format(params: SetPictureFormatInput) -> JsonObject:
         "contrast": pf.Contrast,
         "color_type": cur_color_type,
         "color_type_name": color_type_name,
-        "transparent_background": bool(pf.TransparentBackground),
+        "transparent_background": (
+            None if background == MSO_TRI_STATE_MIXED else bool(background)
+        ),
         "transparent_color_hex": (
             None if transparency is None else int_to_hex(transparency)
         ),
@@ -505,7 +504,7 @@ def set_picture_format(params: SetPictureFormatInput) -> JsonObject:
 def add_picture_from_url(params: AddPictureFromUrlInput) -> JsonObject:
     """Download and embed a picture; fit preserves its aspect ratio."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     data, content_type = assets.download_resource(params.url)
     suffix = Path(urlsplit(params.url).path).suffix.lower()
     if suffix == ".svg" or "svg" in content_type.lower():
@@ -529,7 +528,6 @@ def add_picture_from_url(params: AddPictureFromUrlInput) -> JsonObject:
         ".wmf",
     }:
         suffix = ".png"
-    goto_slide(params.slide_index)
     result = _insert_picture(
         slide,
         data,
@@ -555,7 +553,7 @@ def add_svg_icon(params: AddSvgIconInput) -> JsonObject:
     """Download a public Material icon and embed it using the chosen color."""
     session = get_session("wpp")
     presentation = session.get_document()
-    slide = presentation.Slides(params.slide_index)
+    slide = params.resolve_slide(presentation)
     color = resolve_color(presentation, params.color)
     filename = params.icon_name + ("-fill" if params.filled else "")
     url = f"{ICON_PACKAGE_BASE}/{params.style}/{filename}.svg"
@@ -570,7 +568,6 @@ def add_svg_icon(params: AddSvgIconInput) -> JsonObject:
     svg = data.decode("utf-8").replace("currentColor", color)
     if f'fill="{color}"' not in svg:
         svg = svg.replace("<svg ", f'<svg fill="{color}" ', 1)
-    goto_slide(params.slide_index)
     result = _insert_picture(
         slide,
         svg.encode("utf-8"),
@@ -585,10 +582,9 @@ def add_svg_icon(params: AddSvgIconInput) -> JsonObject:
     return {**result, "icon_name": params.icon_name, "source_url": url}
 
 
-class AddPictureInput(DocumentInput):
+class AddPictureInput(SlideTargetInput):
     """Input for adding an image to a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     file_path: str = Field(..., description="Path to image file")
     left: float = Field(..., description="Left position in points")
     top: float = Field(..., description="Top position in points")
@@ -616,9 +612,8 @@ class AddPictureInput(DocumentInput):
 def add_picture(params: AddPictureInput) -> JsonObject:
     """Add an image from a file path to a slide."""
     path = local_path(params.file_path, exists=True)
-    goto_slide(params.slide_index)
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     pic = slide.Shapes.AddPicture(
         FileName=str(path),
         LinkToFile=MSO_FALSE,

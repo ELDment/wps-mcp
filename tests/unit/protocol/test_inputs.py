@@ -52,11 +52,17 @@ def test_animation_creation_and_partial_update_have_distinct_defaults() -> (
         None,
         None,
     )
-    assert changed.model_fields_set == {
-        "slide_index",
-        "animation_index",
-        "duration",
+    assert changed.model_dump(exclude_unset=True) == {
+        "slide_index": 1,
+        "animation_index": 1,
+        "duration": 0.5,
     }
+
+
+@pytest.mark.parametrize("selector", [{"slide_index": 1}, {"slide_id": 257}])
+def test_animation_selector_is_not_an_update(selector: dict[str, int]) -> None:
+    with pytest.raises(ValidationError, match="setting to change"):
+        UpdateAnimationInput.model_validate({**selector, "animation_index": 1})
 
 
 @pytest.mark.parametrize("field", ["effect", "trigger", "exit"])

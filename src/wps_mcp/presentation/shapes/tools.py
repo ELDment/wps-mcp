@@ -8,6 +8,7 @@ from wps_mcp.common.colors import hex_to_int
 from wps_mcp.common.text import font_size_warning, normalize_text
 from wps_mcp.models import JsonObject, NativeObject
 from wps_mcp.native.runtime import get_session
+from wps_mcp.native.slide_order import slide_at
 from wps_mcp.presentation.constants import (
     GRADIENT_STYLE_MAP,
     MSO_FALSE,
@@ -16,7 +17,7 @@ from wps_mcp.presentation.constants import (
     MSO_TRUE,
     SHAPE_TYPE_NAMES,
 )
-from wps_mcp.presentation.navigation import goto_slide
+from wps_mcp.presentation.navigation import show_slide
 from wps_mcp.presentation.shapes.geometry import apply_geometry, select_targets
 from wps_mcp.presentation.shapes.lookup import (
     PATH_SEPARATOR,
@@ -62,15 +63,14 @@ from wps_mcp.protocol.definitions import tool
 def select_shapes(params: SelectShapesInput) -> JsonObject:
     """Resolve all named shapes before changing the current selection."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
-    shapes = [_get_shape(slide, name) for name in params.shape_names]
-    session.activate_window()
-    goto_slide(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
+    shapes = [resolve_shape(slide, name) for name in params.shape_names]
+    show_slide(session.activate_window(), slide, slide_id=params.slide_id)
     for index, shape in enumerate(shapes):
         shape.Select(MSO_TRUE if index == 0 else MSO_FALSE)
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "selected_shapes": params.shape_names,
         "count": len(shapes),
     }
@@ -84,10 +84,9 @@ def select_shapes(params: SelectShapesInput) -> JsonObject:
 )
 def lock_aspect_ratio(params: LockAspectRatioInput) -> JsonObject:
     """Lock or unlock the aspect ratio of a shape."""
-    goto_slide(params.slide_index)
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
-    shape = _get_shape(slide, params.shape_name_or_index)
+    slide = params.resolve_slide(pres)
+    shape = resolve_shape(slide, params.shape_name_or_index)
     shape.LockAspectRatio = MSO_TRUE if params.locked else MSO_FALSE
     result = {
         "success": True,
@@ -111,16 +110,16 @@ def copy_shape_to_slide(params: CopyShapeToSlideInput) -> JsonObject:
     shape by name (string) or 1-based index (int).
     """
     pres = get_session("wpp").get_document()
-    src_slide = pres.Slides(params.src_slide_index)
-    shape = _get_shape(src_slide, params.shape_name_or_index)
-    dst_slide = pres.Slides(params.dst_slide_index)
+    src_slide = slide_at(pres, params.src_slide_index)
+    shape = resolve_shape(src_slide, params.shape_name_or_index)
+    dst_slide = slide_at(pres, params.dst_slide_index)
     shape.Copy()
     pasted = dst_slide.Shapes.Paste()
     new_shape = pasted(1)
     return {
         "success": True,
         "new_shape_name": new_shape.Name,
-        "destination_slide": params.dst_slide_index,
+        "destination_slide": dst_slide.SlideIndex,
     }
 
 
@@ -128,11 +127,8 @@ def copy_shape_to_slide(params: CopyShapeToSlideInput) -> JsonObject:
 def group_shapes(params: GroupShapesInput) -> JsonObject:
     """Replace at least two top-level shapes with a single group."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
-    require_top_level(
-        slide, params.shape_names, params.slide_index, "wps_ppt_shapes/group"
-    )
-    goto_slide(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
+    require_top_level(slide, params.shape_names, "wps_ppt_shapes/group")
     group = slide.Shapes.Range(tuple(params.shape_names)).Group()
     return {
         "success": True,
@@ -150,11 +146,10 @@ def group_shapes(params: GroupShapesInput) -> JsonObject:
 def ungroup_shapes(params: ShapeInput) -> JsonObject:
     """Replace a group with its child shapes and return their names."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     shape = resolve_shape(slide, params.shape_name_or_index)
     if shape.Type != MSO_GROUP:
         raise ValueError(f"Shape '{shape.Name}' is not a group.")
-    goto_slide(params.slide_index)
     ungrouped = shape.Ungroup()
     return {
         "success": True,
@@ -173,7 +168,7 @@ def ungroup_shapes(params: ShapeInput) -> JsonObject:
 )
 def get_group_items(params: ShapeInput) -> JsonObject:
     """Read child names, reusable group paths, types and geometry in points."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     shape, group_path = resolve_with_path(slide, params.shape_name_or_index)
     if shape.Type != MSO_GROUP:
         raise ValueError(f"Shape '{shape.Name}' is not a group.")
@@ -200,23 +195,22 @@ def get_group_items(params: ShapeInput) -> JsonObject:
 logger = logging.getLogger(__name__)
 
 
-def _get_shape(
-    slide: NativeObject,
-    name_or_index: str | int | None,
-    shape_name: str | None = None,
-    shape_index: int | None = None,
+def _identified_shape(
+    slide: NativeObject, params: ShapeIdentifierInput | UpdateShapeInput
 ) -> NativeObject:
-    """Find a shape on a slide by name or 1-based index."""
-    identifier: str | int
-    if shape_name is not None:
-        identifier = shape_name
-    elif shape_index is not None:
-        identifier = shape_index
-    elif name_or_index is not None:
-        identifier = name_or_index
-    else:
-        raise ValueError("Either shape_name or shape_index must be provided.")
-    return resolve_shape(slide, identifier)
+    if params.shape_name is not None:
+        return resolve_shape(slide, params.shape_name)
+    assert params.shape_index is not None
+    return resolve_shape(slide, params.shape_index)
+
+
+def _slide_and_identified_shape(
+    params: ShapeIdentifierInput,
+) -> tuple[NativeObject, NativeObject]:
+    slide = params.resolve_slide(
+        get_session("wpp").get_document(params.document)
+    )
+    return slide, _identified_shape(slide, params)
 
 
 def _apply_text_style(
@@ -250,8 +244,7 @@ def add_shape(params: AddShapeInput) -> JsonObject:
     """Add an auto shape to a slide (rectangle, oval, arrow, star, etc.)."""
     shape_type_int = resolve_shape_type(params.shape_type)
     pres = get_session("wpp").get_document()
-    goto_slide(params.slide_index)
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     shape = slide.Shapes.AddShape(
         Type=shape_type_int,
         Left=params.left,
@@ -331,9 +324,8 @@ def add_shape(params: AddShapeInput) -> JsonObject:
 )
 def add_textbox(params: AddTextboxInput) -> JsonObject:
     """Add a text box to a slide."""
-    goto_slide(params.slide_index)
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     textbox = slide.Shapes.AddTextbox(
         Orientation=MSO_TEXT_ORIENTATION_HORIZONTAL,
         Left=params.left,
@@ -367,9 +359,8 @@ def add_textbox(params: AddTextboxInput) -> JsonObject:
 )
 def add_line(params: AddLineInput) -> JsonObject:
     """Add a straight line to a slide."""
-    goto_slide(params.slide_index)
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     line = slide.Shapes.AddLine(
         BeginX=params.begin_x,
         BeginY=params.begin_y,
@@ -395,7 +386,7 @@ def add_line(params: AddLineInput) -> JsonObject:
 def update_shape(params: UpdateShapeInput) -> JsonObject:
     """Update each resolved shape once after preflighting all geometry."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     is_batch = params.all or params.shape_names is not None
     if is_batch:
         available = [
@@ -412,9 +403,7 @@ def update_shape(params: UpdateShapeInput) -> JsonObject:
         ]
         targets = list({shape.Id: shape for shape in targets}.values())
     else:
-        targets = [
-            _get_shape(slide, None, params.shape_name, params.shape_index)
-        ]
+        targets = [_identified_shape(slide, params)]
     adjustment_count = 0
     if params.adjustments:
         try:
@@ -446,7 +435,6 @@ def update_shape(params: UpdateShapeInput) -> JsonObject:
                     f"Resulting {dimension} for '{shape.Name}' cannot "
                     f"be negative"
                 )
-    goto_slide(params.slide_index)
     updated: list[JsonObject] = []
     for shape in targets:
         apply_geometry(shape, params)
@@ -488,15 +476,7 @@ def update_shape(params: UpdateShapeInput) -> JsonObject:
 )
 def delete_shape(params: ShapeIdentifierInput) -> JsonObject:
     """Delete a shape from a slide."""
-    goto_slide(params.slide_index)
-    pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
-    shape = _get_shape(
-        slide,
-        None,
-        shape_name=params.shape_name,
-        shape_index=params.shape_index,
-    )
+    _, shape = _slide_and_identified_shape(params)
     deleted_name = shape.Name
     shape.Delete()
     result = {"success": True, "deleted": deleted_name}
@@ -511,15 +491,7 @@ def delete_shape(params: ShapeIdentifierInput) -> JsonObject:
 )
 def duplicate_shape(params: ShapeIdentifierInput) -> JsonObject:
     """Duplicate a shape on the same slide."""
-    goto_slide(params.slide_index)
-    pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
-    shape = _get_shape(
-        slide,
-        None,
-        shape_name=params.shape_name,
-        shape_index=params.shape_index,
-    )
+    _, shape = _slide_and_identified_shape(params)
     dup = shape.Duplicate()
     new_shape = dup(1)
     new_shape.Left = shape.Left + 20
@@ -545,10 +517,7 @@ def set_shape_zorder(params: SetZOrderInput) -> JsonObject:
     )
     if command != BEHIND_TEXT and command not in ZORDER_CMD_MAP:
         raise ValueError(f"Unknown z-order command '{params.command}'")
-    session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
-    shape = _get_shape(slide, None, params.shape_name, params.shape_index)
-    goto_slide(params.slide_index)
+    slide, shape = _slide_and_identified_shape(params)
     placement = {}
     if command == BEHIND_TEXT:
         placement = place_in_zorder(slide, shape, "behind_text")

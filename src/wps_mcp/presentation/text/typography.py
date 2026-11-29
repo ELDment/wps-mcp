@@ -5,16 +5,17 @@ from __future__ import annotations
 import logging
 import unicodedata
 from contextlib import nullcontext
+from itertools import chain
 
 from wps_mcp.models import JsonObject, NativeObject
 from wps_mcp.native.objects import is_optional_member_error
 from wps_mcp.native.runtime import get_session
+from wps_mcp.native.slide_order import slide_at
 from wps_mcp.native.state import temporary_attributes
 from wps_mcp.presentation.constants import (
     PP_AUTO_SIZE_NONE,
     PP_AUTO_SIZE_TEXT_TO_FIT_SHAPE,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.text.measurement import FIT_TOLERANCE_PT
 from wps_mcp.presentation.text.models import CheckTypographyInput
 from wps_mcp.presentation.text.spans import utf16_length
@@ -188,16 +189,17 @@ def check_typography(params: CheckTypographyInput) -> JsonObject:
     issues: list[JsonObject] = []
     fixed: list[JsonObject] = []
     for index in indices:
-        goto_slide(index)
-        slide = presentation.Slides(index)
+        slide = slide_at(presentation, index)
+        page_issues: list[JsonObject] = []
+        page_fixes: list[JsonObject] = []
         for shape_index in range(1, slide.Shapes.Count + 1):
             shape = slide.Shapes(shape_index)
-            identity = {"slide_index": index, "shape_name": shape.Name}
+            name = shape.Name
             edges = _off_slide_edges(shape, slide_width, slide_height)
             if edges:
-                issues.append(
+                page_issues.append(
                     {
-                        **identity,
+                        "shape_name": name,
                         "type": "off_slide",
                         "edges": edges,
                         "fixable": False,
@@ -222,9 +224,9 @@ def check_typography(params: CheckTypographyInput) -> JsonObject:
                         shape.Height - frame.MarginTop - frame.MarginBottom
                     )
                 if natural_height > available_height + FIT_TOLERANCE_PT:
-                    issues.append(
+                    page_issues.append(
                         {
-                            **identity,
+                            "shape_name": name,
                             "type": "auto_shrink" if shrinking else "overflow",
                             "shape_width": round(shape.Width, 2),
                             "fixable": False,
@@ -238,9 +240,9 @@ def check_typography(params: CheckTypographyInput) -> JsonObject:
                 logger.debug(
                     "Cannot measure shape %s", shape.Name, exc_info=True
                 )
-                issues.append(
+                page_issues.append(
                     {
-                        **identity,
+                        "shape_name": name,
                         "type": "measurement_unavailable",
                         "detail": str(error),
                         "fixable": False,
@@ -276,9 +278,9 @@ def check_typography(params: CheckTypographyInput) -> JsonObject:
                             break
                 if successful_width is not None:
                     shape.Width = successful_width
-                    fixed.append(
+                    page_fixes.append(
                         {
-                            **identity,
+                            "shape_name": name,
                             "old_width": round(original_width, 2),
                             "new_width": round(successful_width, 2),
                             "expanded_by": round(
@@ -302,9 +304,9 @@ def check_typography(params: CheckTypographyInput) -> JsonObject:
                         text_range.Characters(native_position, 0).InsertBefore(
                             "\v"
                         )
-                        fixed.append(
+                        page_fixes.append(
                             {
-                                **identity,
+                                "shape_name": name,
                                 "fix_method": "soft_return",
                                 "before": before,
                                 "after": after,
@@ -313,10 +315,20 @@ def check_typography(params: CheckTypographyInput) -> JsonObject:
                 line_issues = _short_lines(
                     shape, params.max_chars, params.max_words
                 )
-            issues.extend(
-                {**identity, "shape_width": round(shape.Width, 2), **issue}
+            page_issues.extend(
+                {
+                    "shape_name": name,
+                    "shape_width": round(shape.Width, 2),
+                    **issue,
+                }
                 for issue in line_issues
             )
+        if page_issues or page_fixes:
+            position, identity = slide.SlideIndex, slide.SlideID
+            for item in chain(page_issues, page_fixes):
+                item.update(slide_index=position, slide_id=identity)
+            issues.extend(page_issues)
+            fixed.extend(page_fixes)
     result: JsonObject = {"issues": issues, "total": len(issues)}
     if params.fix:
         result.update(

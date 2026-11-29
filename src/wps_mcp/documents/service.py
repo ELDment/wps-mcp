@@ -317,8 +317,7 @@ def close_document(params: CloseInput) -> JsonObject:
         if marked_saved:
             document.Saved = True
         try:
-            document.Close()
-            verify_closed()
+            session.close_presentation(document, verify_closed)
         except Exception:
             if marked_saved:
                 try:

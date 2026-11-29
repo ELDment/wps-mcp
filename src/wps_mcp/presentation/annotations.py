@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import Field
 
 from wps_mcp.common.dates import date_text
-from wps_mcp.models import DocumentInput, JsonObject
+from wps_mcp.models import JsonObject
 from wps_mcp.native.objects import is_optional_member_error
 from wps_mcp.native.runtime import get_session
 from wps_mcp.presentation.constants import (
@@ -16,13 +16,13 @@ from wps_mcp.presentation.constants import (
 )
 from wps_mcp.presentation.shapes.lookup import resolve_shape as _get_shape
 from wps_mcp.presentation.shapes.models import ShapeReference
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 
-class AddCommentInput(DocumentInput):
+class AddCommentInput(SlideTargetInput):
     """Input for adding a comment to a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     text: str = Field(..., description="Comment text")
     author: str = Field(default="AI Agent", description="Comment author name")
     author_initials: str = Field(
@@ -32,16 +32,13 @@ class AddCommentInput(DocumentInput):
     top: float = Field(default=0, description="Vertical position in points")
 
 
-class ListCommentsInput(DocumentInput):
+class ListCommentsInput(SlideTargetInput):
     """Input for listing comments on a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
 
-
-class DeleteCommentInput(DocumentInput):
+class DeleteCommentInput(SlideTargetInput):
     """Input for deleting a comment from a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     comment_index: int = Field(..., ge=1, description="1-based comment index")
 
 
@@ -58,7 +55,7 @@ def add_comment(params: AddCommentInput) -> JsonObject:
     Presentation Comments.Add API.
     """
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     slide.Comments.Add(
         params.left,
         params.top,
@@ -86,7 +83,7 @@ def list_comments(params: ListCommentsInput) -> JsonObject:
     position for each comment.
     """
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     comments_col = slide.Comments
     count = comments_col.Count
     comments = []
@@ -115,7 +112,7 @@ def list_comments(params: ListCommentsInput) -> JsonObject:
             }
         )
     return {
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "comments_count": count,
         "comments": comments,
     }
@@ -133,7 +130,7 @@ def delete_comment(params: DeleteCommentInput) -> JsonObject:
     Use wps_ppt_annotations/comments to find the comment index first.
     """
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     comments_col = slide.Comments
     if params.comment_index < 1 or params.comment_index > comments_col.Count:
         raise ValueError(
@@ -150,10 +147,9 @@ ACTION_ON_MAP: dict[str, int] = {
 }
 
 
-class AddHyperlinkInput(DocumentInput):
+class AddHyperlinkInput(SlideTargetInput):
     """Input for adding a hyperlink to a shape."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_name_or_index: ShapeReference = Field(
         ...,
         description="Shape name or one-based index; "
@@ -175,16 +171,13 @@ class AddHyperlinkInput(DocumentInput):
     )
 
 
-class GetHyperlinksInput(DocumentInput):
+class GetHyperlinksInput(SlideTargetInput):
     """Input for listing hyperlinks on a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
 
-
-class RemoveHyperlinkInput(DocumentInput):
+class RemoveHyperlinkInput(SlideTargetInput):
     """Input for removing a hyperlink from a shape."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_name_or_index: ShapeReference = Field(
         ...,
         description="Shape name or one-based index; "
@@ -211,7 +204,7 @@ def add_hyperlink(params: AddHyperlinkInput) -> JsonObject:
     link to slide 3.
     """
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     shape = _get_shape(slide, params.shape_name_or_index)
     action_key = params.action_on
     action_idx = ACTION_ON_MAP[action_key]
@@ -248,7 +241,7 @@ def get_hyperlinks(params: GetHyperlinksInput) -> JsonObject:
     the slide.
     """
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     hyperlinks = []
     for i in range(1, slide.Hyperlinks.Count + 1):
         hl = slide.Hyperlinks(i)
@@ -262,7 +255,7 @@ def get_hyperlinks(params: GetHyperlinksInput) -> JsonObject:
         )
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "hyperlinks_count": slide.Hyperlinks.Count,
         "hyperlinks": hyperlinks,
     }
@@ -282,7 +275,7 @@ def remove_hyperlink(params: RemoveHyperlinkInput) -> JsonObject:
     choose which to remove.
     """
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     shape = _get_shape(slide, params.shape_name_or_index)
     action_key = params.action_on
     action_idx = ACTION_ON_MAP[action_key]

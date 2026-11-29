@@ -9,23 +9,22 @@ from pydantic import Field, field_validator, model_validator
 from wps_mcp.common.colors import RgbColor
 from wps_mcp.models import DocumentInput
 from wps_mcp.presentation.shapes.z_order import ZORDER_FIELD_DESCRIPTION
+from wps_mcp.presentation.target import SlideTargetInput
 
 ShapeReference = (
     Annotated[str, Field(min_length=1)] | Annotated[int, Field(ge=1)]
 )
 
 
-class ShapeInput(DocumentInput):
+class ShapeInput(SlideTargetInput):
     """Identify one shape, including group paths."""
 
-    slide_index: int = Field(ge=1)
     shape_name_or_index: ShapeReference
 
 
-class SelectShapesInput(DocumentInput):
+class SelectShapesInput(SlideTargetInput):
     """Input for selecting multiple shapes on a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_names: list[str] = Field(
         ...,
         description=(
@@ -35,10 +34,9 @@ class SelectShapesInput(DocumentInput):
     )
 
 
-class LockAspectRatioInput(DocumentInput):
+class LockAspectRatioInput(SlideTargetInput):
     """Input for locking/unlocking shape aspect ratio."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_name_or_index: ShapeReference = Field(
         ...,
         description=(
@@ -66,10 +64,9 @@ class CopyShapeToSlideInput(DocumentInput):
     )
 
 
-class GroupShapesInput(DocumentInput):
+class GroupShapesInput(SlideTargetInput):
     """Identify distinct top-level shapes to replace with one group."""
 
-    slide_index: int = Field(ge=1)
     shape_names: list[str] = Field(min_length=2)
 
     @field_validator("shape_names")
@@ -83,10 +80,9 @@ class GroupShapesInput(DocumentInput):
         return values
 
 
-class NewTextShapeInput(DocumentInput):
+class NewTextShapeInput(SlideTargetInput):
     """Share position, text, font and stacking options for new text shapes."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     left: float = Field(..., description="Left position in points")
     top: float = Field(..., description="Top position in points")
     width: float = Field(..., description="Width in points", gt=0)
@@ -225,10 +221,9 @@ class AddTextboxInput(NewTextShapeInput):
     )
 
 
-class AddLineInput(DocumentInput):
+class AddLineInput(SlideTargetInput):
     """Input for adding a line to a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     begin_x: float = Field(..., description="Start X position in points")
     begin_y: float = Field(..., description="Start Y position in points")
     end_x: float = Field(..., description="End X position in points")
@@ -238,16 +233,13 @@ class AddLineInput(DocumentInput):
     )
 
 
-class ListShapesInput(DocumentInput):
+class ListShapesInput(SlideTargetInput):
     """Input for listing shapes on a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
 
-
-class ShapeIdentifierInput(DocumentInput):
+class ShapeIdentifierInput(SlideTargetInput):
     """Input for identifying a shape by name or index."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_name: str | None = Field(
         default=None,
         description=(
@@ -271,10 +263,9 @@ class ShapeIdentifierInput(DocumentInput):
         return self
 
 
-class UpdateShapeInput(DocumentInput):
+class UpdateShapeInput(SlideTargetInput):
     """Input for updating shape properties."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_name: str | None = Field(
         default=None,
         description=(

@@ -295,6 +295,57 @@ def test_image_export_never_publishes_invalid_output(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("operation", ["images", "clipboard", "current"])
+def test_export_receipt_tracks_the_slide_across_an_insert(
+    operation: str,
+    session: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    deck = session.get_document.return_value
+    original = Mock(SlideID=102, SlideIndex=2)
+    pages = [Mock(SlideID=101, SlideIndex=1), original]
+    deck.Slides = Mock(Count=len(pages), side_effect=lambda i: pages[i - 1])
+    deck.Slides.FindBySlideID.side_effect = lambda identity: next(
+        (page for page in pages if page.SlideID == identity), None
+    )
+    deck.Windows.Count = 1
+    deck.Windows.Item(1).View.Slide = original
+
+    def render(path: str, image_format: str) -> None:
+        pages.insert(0, Mock(SlideID=103))
+        for index, slide in enumerate(pages, 1):
+            slide.SlideIndex = index
+        deck.Slides.Count = len(pages)
+        with Image.new("RGB", (4, 4), "white") as image:
+            image.save(path, format=image_format)
+
+    original.Export.side_effect = render
+    if operation == "images":
+        result = export.export_images(
+            export.ExportImagesInput(output_dir=str(tmp_path), slide_index=2)
+        )
+        assert result["slide_index"] == 3
+        assert result["slide_id"] == 102
+        assert result["requested_slide_index"] == 2
+        assert result["total_slides"] == 3
+        assert result["files"] == [str(tmp_path / "Slide2.png")]
+    else:
+        monkeypatch.setattr(export, "ensure_clipboard_available", Mock())
+        copy = Mock(return_value="image/png")
+        monkeypatch.setattr(export, "copy_images", copy)
+        result = export.copy_to_clipboard(
+            export.CopyToClipboardInput(
+                slide_indices=[2] if operation == "clipboard" else None
+            )
+        )
+        assert copy.call_args.args[0][0].name == "Slide2.png"
+    assert result["requested_slide_indices"] == [2]
+    assert result["slide_indices"] == [3]
+    assert result["slide_ids"] == [102]
+    original.Export.assert_called_once()
+
+
 def test_image_export_preserves_concurrent_destination(
     monkeypatch: pytest.MonkeyPatch,
     session: Mock,

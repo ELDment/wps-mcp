@@ -144,7 +144,7 @@ def _adjustment_info(shape: NativeObject) -> JsonObject:
 def list_shapes(params: ListShapesInput) -> JsonObject:
     """List all shapes on a slide."""
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     shapes = []
     for i in range(1, slide.Shapes.Count + 1):
         shape = slide.Shapes(i)
@@ -176,7 +176,7 @@ def list_shapes(params: ListShapesInput) -> JsonObject:
             }
         )
     result = {
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "shapes_count": slide.Shapes.Count,
         "shapes": shapes,
     }
@@ -196,7 +196,7 @@ def list_shapes(params: ListShapesInput) -> JsonObject:
 def get_shape_info(params: ShapeIdentifierInput) -> JsonObject:
     """Get detailed information about a specific shape."""
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     identifier = (
         params.shape_name
         if params.shape_name is not None

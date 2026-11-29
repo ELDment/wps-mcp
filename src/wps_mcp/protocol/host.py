@@ -9,7 +9,7 @@ import sys
 from wps_mcp.errors import WpsError, encode_error
 from wps_mcp.models import Component, JsonObject
 from wps_mcp.native.components import SPECS
-from wps_mcp.native.context import CALL_DOCUMENT
+from wps_mcp.native.context import CALL_DOCUMENT, CALL_OPERATION
 from wps_mcp.native.linux import RpcSession
 from wps_mcp.native.runtime import Runtime
 from wps_mcp.native.transport import receive_message, send_message
@@ -44,11 +44,13 @@ def dispatch(
         if target != component:
             raise ValueError("Operation belongs to a different WPS component")
         token = CALL_DOCUMENT.set(request.get("document"))
+        operation_token = CALL_OPERATION.set(operation)
         try:
             result = runtime.sessions[component].execute(
                 definition.function, params
             )
         finally:
+            CALL_OPERATION.reset(operation_token)
             CALL_DOCUMENT.reset(token)
         if isinstance(result, bytes):
             return {

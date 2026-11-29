@@ -14,7 +14,9 @@ from wps_mcp.common.paths import destination, local_path
 from wps_mcp.models import DocumentInput, JsonObject, NativeObject
 from wps_mcp.native.clipboard import copy_images, ensure_clipboard_available
 from wps_mcp.native.files import temporary_directory
+from wps_mcp.native.objects import slide_by_id
 from wps_mcp.native.runtime import get_runtime, get_session
+from wps_mcp.native.slide_order import slide_at
 from wps_mcp.presentation.access import get_shape, get_slide
 from wps_mcp.presentation.constants import SHAPE_FORMAT_MAP
 from wps_mcp.presentation.shapes.models import ShapeInput
@@ -206,6 +208,21 @@ def _export_slide_image(
         exported.verify()
 
 
+def _render_slides(
+    slides: list[NativeObject],
+    paths: list[Path],
+    image_format: str,
+    width: int | None,
+    height: int | None,
+) -> tuple[list[int], list[int]]:
+    """Return positions and stable IDs of the objects actually rendered."""
+    for slide, path in zip(slides, paths, strict=True):
+        _export_slide_image(slide, path, image_format, width, height)
+    return [slide.SlideIndex for slide in slides], [
+        slide.SlideID for slide in slides
+    ]
+
+
 @tool(
     "wps_ppt_export",
     component="wpp",
@@ -213,7 +230,7 @@ def _export_slide_image(
     operation="images",
 )
 def export_images(params: ExportImagesInput) -> JsonObject:
-    """Export verified slide images without replacing existing files."""
+    """Export images and report requested indices, rendered indices and IDs."""
     output_dir = local_path(params.output_dir)
     if output_dir.exists() and not output_dir.is_dir():
         raise ValueError("output_dir must be a directory")
@@ -224,6 +241,8 @@ def export_images(params: ExportImagesInput) -> JsonObject:
     elif params.slide_indices is not None:
         targets = params.slide_indices
     elif params.from_index is not None and params.to_index is not None:
+        if params.to_index > total:
+            raise ValueError(f"Slide indices must be within 1-{total}")
         targets = list(range(params.from_index, params.to_index + 1))
     else:
         targets = list(range(1, total + 1))
@@ -250,14 +269,11 @@ def export_images(params: ExportImagesInput) -> JsonObject:
         prefix="wps_export_", dir=output_dir
     ) as directory:
         staged = [Path(directory) / path.name for path in paths]
-        for index, path in zip(targets, staged, strict=True):
-            _export_slide_image(
-                presentation.Slides(index),
-                path,
-                params.format,
-                params.width,
-                params.height,
-            )
+        slides = [slide_at(presentation, index) for index in targets]
+        actual_indices, identities = _render_slides(
+            slides, staged, params.format, params.width, params.height
+        )
+        total = int(presentation.Slides.Count)
         published: list[str] = []
         try:
             for source, target in zip(staged, paths, strict=True):
@@ -272,13 +288,17 @@ def export_images(params: ExportImagesInput) -> JsonObject:
         "success": True,
         "output_dir": str(output_dir),
         "format": params.format,
-        "slide_indices": targets,
+        "requested_slide_indices": targets,
+        "slide_indices": actual_indices,
+        "slide_ids": identities,
         "total_slides": total,
         "files_count": len(paths),
         "files": [str(path) for path in paths],
     }
     if params.slide_index is not None:
-        result["slide_index"] = params.slide_index
+        result["requested_slide_index"] = params.slide_index
+        result["slide_index"] = actual_indices[0]
+        result["slide_id"] = identities[0]
     return result
 
 
@@ -289,41 +309,42 @@ def export_images(params: ExportImagesInput) -> JsonObject:
     operation="clipboard",
 )
 def copy_to_clipboard(params: CopyToClipboardInput) -> JsonObject:
-    """Copy one image or a desktop file list for multiple images."""
+    """Copy images and report requested indices, positions and IDs."""
     ensure_clipboard_available()
     session = get_session("wpp")
     presentation = session.get_document(params.document)
     indices = params.slide_indices
     if indices is None:
-        window = session.get_window()
-        if window is None:
+        windows = presentation.Windows
+        if not windows.Count:
             raise ValueError(
                 "No editor window is available; specify slide_indices"
             )
-        indices = [int(window.View.Slide.SlideIndex)]
-    if any(index > presentation.Slides.Count for index in indices):
-        raise ValueError(
-            f"Slide indices must be within 1-{presentation.Slides.Count}"
-        )
+        current = slide_by_id(presentation, windows.Item(1).View.Slide.SlideID)
+        indices = [int(current.SlideIndex)]
+        slides = [current]
+    else:
+        if any(index > presentation.Slides.Count for index in indices):
+            raise ValueError(
+                f"Slide indices must be within 1-{presentation.Slides.Count}"
+            )
+        slides = [slide_at(presentation, index) for index in indices]
     with ExitStack() as resources:
         directory = resources.enter_context(
             temporary_directory(prefix="wps_clipboard_")
         )
         paths = [Path(directory) / f"Slide{index}.png" for index in indices]
-        for index, path in zip(indices, paths, strict=True):
-            _export_slide_image(
-                presentation.Slides(index),
-                path,
-                "png",
-                params.width,
-                params.height,
-            )
+        actual_indices, identities = _render_slides(
+            slides, paths, "png", params.width, params.height
+        )
         method = copy_images(paths)
         if len(paths) > 1:
             get_runtime().resources.enter_context(resources.pop_all())
     return {
         "success": True,
-        "slide_indices": indices,
+        "requested_slide_indices": indices,
+        "slide_indices": actual_indices,
+        "slide_ids": identities,
         "count": len(indices),
         "method": method,
         "temp_dir": directory if len(indices) > 1 else None,

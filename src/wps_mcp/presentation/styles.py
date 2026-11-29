@@ -17,12 +17,12 @@ from wps_mcp.errors import (
 )
 from wps_mcp.models import DocumentInput, InputModel, JsonObject, NativeObject
 from wps_mcp.native.runtime import get_session
+from wps_mcp.native.slide_order import slide_at
 from wps_mcp.presentation.constants import (
     MSO_FALSE,
     MSO_SHAPE_RECTANGLE,
     MSO_TRUE,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.formatting import (
     FillOptions,
     GlowOptions,
@@ -37,6 +37,7 @@ from wps_mcp.presentation.shapes.formatting import (
 )
 from wps_mcp.presentation.shapes.lookup import resolve_shape
 from wps_mcp.presentation.shapes.models import ShapeReference
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.presentation.text.formatting import (
     apply_font_format,
     apply_text_format,
@@ -192,11 +193,10 @@ def set_default_shape_style(params: SetDefaultShapeStyleInput) -> JsonObject:
     session = get_session("wpp")
     presentation = session.get_document()
     if params.slide_index is not None:
-        slide = presentation.Slides(params.slide_index)
+        slide = slide_at(presentation, params.slide_index)
         if params.shape_name_or_index is None:
             raise ValueError("A template shape is required")
         shape = resolve_shape(slide, params.shape_name_or_index)
-        goto_slide(params.slide_index)
         shape.SetShapesDefaultProperties()
         return {"success": True, "source_shape": shape.Name}
     if presentation.Slides.Count == 0:
@@ -233,10 +233,9 @@ def set_default_shape_style(params: SetDefaultShapeStyleInput) -> JsonObject:
     return {"success": True}
 
 
-class CopyFormattingInput(DocumentInput):
+class CopyFormattingInput(SlideTargetInput):
     """Input for copying formatting from one shape to others."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     source_shape: str | int = Field(
         ..., description="Source shape name or one-based index."
     )
@@ -263,7 +262,7 @@ def copy_formatting(params: CopyFormattingInput) -> JsonObject:
     slide. Identify shapes by name (string) or 1-based index (int).
     """
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     source_shape = resolve_shape(slide, params.source_shape)
     targets = [
         resolve_shape(slide, target_id) for target_id in params.target_shapes
@@ -303,10 +302,9 @@ StyleChange: TypeAlias = Annotated[
 ]
 
 
-class ApplyStyleInput(DocumentInput):
+class ApplyStyleInput(SlideTargetInput):
     """Apply ordered formatting changes to one or more distinct shapes."""
 
-    slide_index: int = Field(ge=1)
     shapes: list[ShapeReference] = Field(min_length=1)
     operations: list[StyleChange] = Field(min_length=1)
 
@@ -330,7 +328,7 @@ def apply_style(params: ApplyStyleInput) -> JsonObject:
     changed its target and is never automatically replayed.
     """
     session = get_session("wpp")
-    slide = session.get_document(params.document).Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document(params.document))
     shapes = [resolve_shape(slide, reference) for reference in params.shapes]
     for shape in shapes:
         for operation in params.operations:
@@ -358,7 +356,6 @@ def apply_style(params: ApplyStyleInput) -> JsonObject:
                 _ = shape.TextFrame.TextRange.Font
                 if model.highlight_color is not None:
                     _ = shape.TextFrame2.TextRange.Font.Highlight
-    goto_slide(params.slide_index)
     results: list[JsonObject] = []
     failed = 0
     for reference, shape in zip(params.shapes, shapes, strict=True):

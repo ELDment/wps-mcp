@@ -10,9 +10,11 @@ from wps_mcp.errors import (
     OperationTimeoutError,
     UnknownOutcomeError,
     WpsUnavailableError,
+    native_errors,
 )
 from wps_mcp.models import DocumentInput, JsonObject
 from wps_mcp.native.runtime import get_session
+from wps_mcp.native.slide_order import slide_at
 from wps_mcp.presentation.constants import (
     ALIGN_CMD_MAP,
     DISTRIBUTE_CMD_MAP,
@@ -23,7 +25,6 @@ from wps_mcp.presentation.constants import (
     MSO_TRUE,
     SLIDE_SIZE_MAP,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.formatting import GradientStyle
 from wps_mcp.presentation.shapes.lookup import require_top_level, resolve_shape
 from wps_mcp.presentation.shapes.models import GroupShapesInput, ShapeInput
@@ -158,11 +159,8 @@ class MergeShapesInput(GroupShapesInput):
 def align_shapes(params: AlignShapesInput) -> JsonObject:
     """Align shapes to each other or relative to slide edges."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
-    require_top_level(
-        slide, params.shape_names, params.slide_index, "wps_ppt_layout/align"
-    )
-    goto_slide(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
+    require_top_level(slide, params.shape_names, "wps_ppt_layout/align")
     slide.Shapes.Range(tuple(params.shape_names)).Align(
         ALIGN_CMD_MAP[params.align_to],
         MSO_TRUE if params.relative_to_slide else MSO_FALSE,
@@ -184,14 +182,12 @@ def align_shapes(params: AlignShapesInput) -> JsonObject:
 def distribute_shapes(params: DistributeShapesInput) -> JsonObject:
     """Distribute shapes evenly between the outermost shapes or slide edges."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     require_top_level(
         slide,
         params.shape_names,
-        params.slide_index,
         "wps_ppt_layout/distribute",
     )
-    goto_slide(params.slide_index)
     slide.Shapes.Range(tuple(params.shape_names)).Distribute(
         DISTRIBUTE_CMD_MAP[params.direction],
         MSO_TRUE if params.relative_to_slide else MSO_FALSE,
@@ -295,12 +291,12 @@ def set_slide_background(params: SetSlideBackgroundInput) -> JsonObject:
     else:
         assert params.slide_index is not None
         indices = [params.slide_index]
-    slides = [presentation.Slides(index) for index in indices]
-    outcomes: list[JsonObject] = []
-    applied: list[int] = []
-    for index, slide in zip(indices, slides, strict=True):
+    slides = [slide_at(presentation, index) for index in indices]
+    outcomes: list[JsonObject] = [
+        {"slide_id": slide.SlideID} for slide in slides
+    ]
+    for slide, outcome in zip(slides, outcomes, strict=True):
         try:
-            goto_slide(index)
             if params.fill_type == "master":
                 slide.FollowMasterBackground = MSO_TRUE
             else:
@@ -327,8 +323,7 @@ def set_slide_background(params: SetSlideBackgroundInput) -> JsonObject:
                     and params.fill_type != "none"
                 ):
                     fill.Transparency = params.transparency
-            applied.append(index)
-            outcomes.append({"slide_index": index, "status": "success"})
+            outcome["status"] = "success"
         except (
             UnknownOutcomeError,
             OperationTimeoutError,
@@ -336,24 +331,31 @@ def set_slide_background(params: SetSlideBackgroundInput) -> JsonObject:
         ):
             raise
         except Exception as error:
-            outcomes.append(
-                {
-                    "slide_index": index,
-                    "status": "failed",
-                    "error": str(error),
-                    "may_have_changes": True,
-                }
+            outcome.update(
+                status="failed", error=str(error), may_have_changes=True
             )
+    for outcome, slide in zip(outcomes, slides, strict=True):
+        try:
+            outcome["slide_index"] = slide.SlideIndex
+        except native_errors() as error:
+            # The page can be deleted after WPS applied its background.
+            outcome["slide_index"] = None
+            outcome["position_warning"] = str(error)
+    applied = [
+        outcome for outcome in outcomes if outcome["status"] == "success"
+    ]
     result: JsonObject = {
         "status": "success"
         if len(applied) == len(indices)
         else ("partial_success" if applied else "failed"),
-        "slide_indices": applied,
+        "slide_indices": [outcome["slide_index"] for outcome in applied],
+        "slide_ids": [outcome["slide_id"] for outcome in applied],
         "fill_type": params.fill_type,
         "results": outcomes,
     }
     if params.slide_indices is None:
-        result["slide_index"] = params.slide_index
+        result["slide_index"] = outcomes[0]["slide_index"]
+        result["slide_id"] = outcomes[0]["slide_id"]
     return result
 
 
@@ -361,9 +363,8 @@ def set_slide_background(params: SetSlideBackgroundInput) -> JsonObject:
 def flip_shape(params: FlipShapeInput) -> JsonObject:
     """Mirror a shape and report its horizontal and vertical flip state."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     shape = resolve_shape(slide, params.shape_name_or_index)
-    goto_slide(params.slide_index)
     shape.Flip(FLIP_CMD_MAP[params.direction])
     return {
         "success": True,
@@ -382,14 +383,11 @@ def flip_shape(params: FlipShapeInput) -> JsonObject:
 def merge_shapes(params: MergeShapesInput) -> JsonObject:
     """Merge shapes using union, combine, intersect, subtract or fragment."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
-    require_top_level(
-        slide, params.shape_names, params.slide_index, "wps_ppt_layout/merge"
-    )
+    slide = params.resolve_slide(session.get_document())
+    require_top_level(slide, params.shape_names, "wps_ppt_layout/merge")
     primary = resolve_shape(
         slide, params.primary_shape or params.shape_names[0]
     )
-    goto_slide(params.slide_index)
     slide.Shapes.Range(tuple(params.shape_names)).MergeShapes(
         MERGE_CMD_MAP[params.merge_type], primary
     )

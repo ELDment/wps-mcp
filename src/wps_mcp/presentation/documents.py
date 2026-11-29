@@ -10,12 +10,10 @@ from pydantic import Field, model_validator
 
 from wps_mcp.errors import native_errors
 from wps_mcp.models import DocumentInput, InputModel, JsonObject, NativeObject
-from wps_mcp.native.context import CALL_DOCUMENT
 from wps_mcp.native.discovery import template_directory
 from wps_mcp.native.runtime import get_session
-from wps_mcp.native.selection import document_key
+from wps_mcp.native.selection import resolve_presentation
 from wps_mcp.presentation.access import get_slide
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.lookup import resolve_shape as _get_shape
 from wps_mcp.presentation.shapes.models import ShapeReference
 from wps_mcp.protocol.definitions import tool
@@ -83,8 +81,6 @@ def _resolve_target(params: SetTagInput | GetTagsInput) -> NativeObject:
 def set_tag(params: SetTagInput) -> JsonObject:
     """Set a tag (key-value pair) on a shape, slide, or presentation."""
     target = _resolve_target(params)
-    if params.slide_index is not None:
-        goto_slide(params.slide_index)
     target.Tags.Add(params.tag_name, params.tag_value)
     result = {
         "success": True,
@@ -148,45 +144,6 @@ class ListTemplatesInput(InputModel):
     templates_dir: str | None = Field(default=None, min_length=1)
 
 
-def resolve_presentation(
-    app: NativeObject,
-    presentation_index: int | None = None,
-    presentation_name: str | None = None,
-    *,
-    document: str | None = None,
-    enforce_target: bool = True,
-) -> NativeObject:
-    """Resolve selectors and reject explicit document conflicts."""
-    if presentation_index is not None and presentation_name is not None:
-        raise ValueError(
-            "Specify presentation_index or presentation_name, not both"
-        )
-    session = get_session("wpp")
-    explicit_document = document or (
-        CALL_DOCUMENT.get() if enforce_target else None
-    )
-    if presentation_index is None and presentation_name is None:
-        return session.get_document(explicit_document)
-    if presentation_index is not None:
-        if not 1 <= presentation_index <= app.Presentations.Count:
-            raise ValueError(
-                f"Presentation index {presentation_index} out of range "
-                f"(1-{app.Presentations.Count})"
-            )
-        candidate = app.Presentations(presentation_index)
-    else:
-        candidate = session.get_document(presentation_name)
-    if explicit_document is not None:
-        requested = session.get_document(explicit_document)
-        if document_key(candidate.FullName) != document_key(
-            requested.FullName
-        ):
-            raise ValueError(
-                "document conflicts with presentation_index/presentation_name"
-            )
-    return candidate
-
-
 @tool(
     "wps_ppt_document",
     component="wpp",
@@ -205,7 +162,7 @@ def activate_presentation(params: PresentationInput) -> JsonObject:
         )
     session = get_session("wpp")
     presentation = resolve_presentation(
-        session.get_application(),
+        session,
         params.presentation_index,
         params.presentation_name,
         document=params.document,

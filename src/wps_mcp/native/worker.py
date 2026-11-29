@@ -68,6 +68,10 @@ class StaWorker:
         name: str,
         scope: Callable[[], AbstractContextManager[Any]] = nullcontext,
         *,
+        call_scope: Callable[
+            [Callable[[], bool]], AbstractContextManager[bool]
+        ]
+        | None = None,
         queue_timeout: float = 60.0,
         call_timeout: float = 30.0,
         startup_timeout: float = 5.0,
@@ -77,6 +81,7 @@ class StaWorker:
             raise ValueError("Timeouts must be finite and positive")
         self.name = name
         self._scope = scope
+        self._call_scope = call_scope or (lambda cancelled: nullcontext(True))
         self._queue_timeout = queue_timeout
         self._call_timeout = call_timeout
         self._startup_timeout = startup_timeout
@@ -115,18 +120,7 @@ class StaWorker:
             with self._scope():
                 self._ready.set()
                 while (item := self._queue.get()) is not None:
-                    if item.future.set_running_or_notify_cancel():
-                        item.started.set()
-                        try:
-                            result = item.context.run(
-                                item.function, *item.arguments, **item.keywords
-                            )
-                        except BaseException as error:
-                            item.future.set_exception(detach_error(error))
-                        else:
-                            item.future.set_result(result)
-                            del result
-                    item.started.set()
+                    self._run_item(item)
                     del item
         except BaseException as error:
             if self._ready.is_set():
@@ -140,6 +134,28 @@ class StaWorker:
             with self._lock:
                 self._stopping = True
                 self._cancel_queued()
+
+    def _run_item(self, item: WorkItem) -> None:
+        future = item.future
+        try:
+            with self._call_scope(
+                lambda: self._stopping or future.cancelled()
+            ) as acquired:
+                if not acquired or self._stopping:
+                    future.cancel()
+                    return
+                if not future.set_running_or_notify_cancel():
+                    return
+                item.started.set()
+                result = item.context.run(
+                    item.function, *item.arguments, **item.keywords
+                )
+        except BaseException as error:
+            # Admission can fail while the caller is still free to cancel.
+            if future.running() or future.set_running_or_notify_cancel():
+                future.set_exception(detach_error(error))
+        else:
+            future.set_result(result)
 
     def _cancel_queued(self) -> None:
         """Drain pending work while the caller holds the lifecycle lock."""

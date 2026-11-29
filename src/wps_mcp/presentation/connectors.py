@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
-from wps_mcp.models import DocumentInput, JsonObject, NativeObject
+from wps_mcp.models import JsonObject, NativeObject
 from wps_mcp.native.objects import capabilities_for
 from wps_mcp.native.runtime import get_session
 from wps_mcp.presentation.constants import (
@@ -15,13 +15,13 @@ from wps_mcp.presentation.constants import (
     MSO_ARROWHEAD_STEALTH,
     MSO_ARROWHEAD_TRIANGLE,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.formatting import (
     LineOptions,
     apply_formatting,
 )
 from wps_mcp.presentation.shapes.lookup import resolve_shape
 from wps_mcp.presentation.shapes.models import ShapeInput
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 CONNECTOR_TYPE_MAP = {"straight": 1, "elbow": 2, "curve": 3}
@@ -49,10 +49,9 @@ ArrowLength = Literal["short", "medium", "long"]
 ArrowWidth = Literal["narrow", "medium", "wide"]
 
 
-class AddConnectorInput(DocumentInput):
+class AddConnectorInput(SlideTargetInput):
     """Attach a new connector to two named shapes."""
 
-    slide_index: int = Field(ge=1)
     connector_type: Literal["straight", "elbow", "curve"] = "elbow"
     begin_shape: str = Field(min_length=1)
     begin_site: ConnectionSite = 1
@@ -121,12 +120,11 @@ def add_connector(params: AddConnectorInput) -> JsonObject:
     endpoints are resolved before the new connector is created.
     """
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     begin = resolve_shape(slide, params.begin_shape)
     end = resolve_shape(slide, params.end_shape)
     begin_site = resolve_site(begin, params.begin_site)
     end_site = resolve_site(end, params.end_site)
-    goto_slide(params.slide_index)
     connector = slide.Shapes.AddConnector(
         CONNECTOR_TYPE_MAP[params.connector_type], 0, 0, 100, 100
     )
@@ -149,7 +147,7 @@ def add_connector(params: AddConnectorInput) -> JsonObject:
 def format_connector(params: FormatConnectorInput) -> JsonObject:
     """Set line and arrowhead properties and optionally reconnect endpoints."""
     session = get_session("wpp")
-    slide = session.get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(session.get_document())
     shape = resolve_shape(slide, params.shape_name_or_index)
     if not shape.Connector:
         raise ValueError(f"Shape '{shape.Name}' is not a connector.")
@@ -162,7 +160,6 @@ def format_connector(params: FormatConnectorInput) -> JsonObject:
         if reference is not None:
             target = resolve_shape(slide, reference)
             connections.append((name, target, resolve_site(target, site or 1)))
-    goto_slide(params.slide_index)
     result = apply_formatting(shape, params)
     for attribute, value, mapping in (
         ("BeginArrowheadStyle", params.begin_arrow, ARROW_STYLE_MAP),

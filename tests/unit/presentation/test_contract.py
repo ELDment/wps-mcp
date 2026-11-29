@@ -10,12 +10,97 @@ from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image
 from pydantic import ValidationError
 
-from wps_mcp.models import JsonObject
+from wps_mcp.errors import DocumentNotFoundError, WpsError
+from wps_mcp.models import InputModel, JsonObject
+from wps_mcp.native.capabilities import get_capabilities
+from wps_mcp.presentation import application, media, slideshow
 from wps_mcp.presentation import exports as export
-from wps_mcp.presentation import media
 from wps_mcp.presentation import styles as style
 from wps_mcp.protocol.definitions import DEFINITIONS
 from wps_mcp.protocol.server import build_server, lifespan
+
+
+@pytest.mark.parametrize("visible_window", [False, True])
+def test_app_info_separates_window_from_default_target(
+    monkeypatch: pytest.MonkeyPatch, visible_window: bool
+) -> None:
+    session = Mock()
+    app = session.get_application()
+    app.Presentations.Count = 2
+    app.Windows.Count = int(visible_window)
+    active = app.ActiveWindow.Presentation
+    active.Name, active.FullName = "b.pptx", "/decks/b.pptx"
+    session.get_document.return_value.FullName = "/decks/a.pptx"
+    monkeypatch.setattr(application, "get_session", lambda component: session)
+
+    info = application.get_app_info(InputModel())
+    assert info["target_presentation"] == "/decks/a.pptx"
+    assert info["active_presentation"] == (
+        "b.pptx" if visible_window else None
+    )
+    assert info["active_presentation_full_name"] == (
+        "/decks/b.pptx" if visible_window else None
+    )
+    session.get_document.side_effect = DocumentNotFoundError("ambiguous")
+    ambiguous = application.get_app_info(InputModel())
+    assert ambiguous["active_presentation"] == info["active_presentation"]
+    assert ambiguous["target_presentation"] is None
+    assert ambiguous["selection_warning"] == "ambiguous"
+
+
+@pytest.mark.parametrize(
+    ("backend", "view", "native_id"),
+    [
+        ("com", "normal", 9),
+        ("com", "slide", 1),
+        ("com", "print_preview", 10),
+        ("rpc", "normal", 1),
+        ("js", "reading", 10),
+    ],
+)
+def test_view_type_round_trip(
+    monkeypatch: pytest.MonkeyPatch, backend: str, view: str, native_id: int
+) -> None:
+    session = Mock()
+    monkeypatch.setattr(application, "get_session", lambda component: session)
+    monkeypatch.setattr(
+        application,
+        "capabilities_for",
+        lambda window: get_capabilities(backend),
+    )
+    params = application.SetViewInput(view_type=view)
+    info = application.set_view(params)
+    assert session.get_window().ViewType == native_id
+    assert info["view_type"] == view
+
+
+@pytest.mark.parametrize("exit_fails", [False, True])
+def test_order_change_after_start_stops_only_the_started_show(
+    monkeypatch: pytest.MonkeyPatch, exit_fails: bool
+) -> None:
+    deck = Mock()
+    deck.Slides.Count = 2
+    settings = deck.SlideShowSettings
+    settings.ShowType = 3
+    window = settings.Run.return_value
+    if exit_fails:
+        window.View.Exit.side_effect = RuntimeError("window is busy")
+    monkeypatch.setattr(slideshow, "_show_presentation", lambda: deck)
+    monkeypatch.setattr(
+        slideshow,
+        "verify_slide_positions",
+        Mock(side_effect=[None, WpsError("slide order changed")]),
+    )
+
+    with pytest.raises(WpsError, match="slide order changed") as failure:
+        slideshow.slideshow_start(slideshow.SlideShowStartInput(start_slide=1))
+
+    settings.Run.assert_called_once_with()
+    window.View.Exit.assert_called_once_with()
+    assert settings.ShowType == 3
+    if exit_fails:
+        assert "may still be running" in str(failure.value)
+        assert "window is busy" in str(failure.value)
 
 
 def test_presentation_catalog_contains_only_grouped_operations() -> None:

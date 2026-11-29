@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -147,6 +148,27 @@ async def slides(deck: Deck, directory: Path) -> None:
     )
     after = await deck.call("slides", "list", document=deck.identity)
     assert len(after["slides"]) == len(before["slides"])
+    ids = [row["slide_id"] for row in after["slides"]]
+    await deck.call(
+        "slides",
+        "move",
+        document=deck.identity,
+        slide_id=ids[0],
+        new_position=len(ids),
+    )
+    moved = await deck.call("slides", "list", document=deck.identity)
+    assert [row["slide_id"] for row in moved["slides"]] == ids[1:] + ids[:1]
+    copied = await deck.call(
+        "slides",
+        "copy",
+        document=deck.identity,
+        slide_ids=ids[:2],
+        insert_at=2,
+    )
+    expected = [row["slide_id"] for row in moved["slides"]]
+    expected[1:1] = copied["new_slide_ids"]
+    listing = await deck.call("slides", "list", document=deck.identity)
+    assert [row["slide_id"] for row in listing["slides"]] == expected
 
 
 async def sections(deck: Deck, directory: Path) -> None:
@@ -190,9 +212,43 @@ async def sections(deck: Deck, directory: Path) -> None:
         action="delete",
     )
     assert await deck.call("slides", "list", document=deck.identity) == before
-    assert (await deck.call("sections", "list", document=deck.identity))[
-        "slides_total"
-    ] == 3
+    remaining = await deck.call("sections", "list", document=deck.identity)
+    assert remaining["slides_total"] == 3
+    assert [item["name"] for item in remaining["sections"]] == [
+        item["name"] for item in state["sections"] if item["name"] != "第二节"
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows WPP COM views")
+def test_sorter_edits_follow_the_original_slide(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def edit(deck: Deck, directory: Path) -> None:
+        target = {"document": deck.identity}
+        added = await deck.call("slides", "add", **target)
+        original = {"slide_id": added["slide_id"], **target}
+        await deck.call("app", "set_view", view_type="slide_sorter", **target)
+        for _ in range(2):
+            await deck.call("slides", "goto", **original)
+        await deck.call("slides", "delete", slide_index=1, **target)
+        inserted = await deck.call("slides", "add", position=1, **target)
+        await deck.call(
+            "slides", "set_notes", notes_text="persistent", **original
+        )
+        listing = await deck.call("slides", "list", **target)
+        assert [row["slide_id"] for row in listing["slides"]] == [
+            inserted["slide_id"],
+            added["slide_id"],
+        ]
+        saved = await deck.client.save_and_reopen(
+            "wpp", deck.identity, directory / "stable.pptx"
+        )
+        notes = await deck.call(
+            "slides", "notes", slide_index=2, document=saved
+        )
+        assert notes["notes_text"] == "persistent"
+
+    run_presentation(edit, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize(

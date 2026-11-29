@@ -13,6 +13,7 @@ from wps_mcp.models import JsonObject, NativeObject
 from wps_mcp.native.files import temporary_directory
 from wps_mcp.native.runtime import get_session
 from wps_mcp.native.session import LocalSession
+from wps_mcp.native.slide_order import verify_slide_positions
 
 
 def export_pdf_to(
@@ -26,6 +27,7 @@ def export_pdf_to(
     elif session.component == "et":
         document.ExportAsFixedFormat(0, str(file_path))
     else:
+        verify_slide_positions(document)
         document.ExportAsFixedFormat(
             str(file_path),
             2,
@@ -33,6 +35,7 @@ def export_pdf_to(
             PrintRange=None,
             RangeType=1,
         )
+        verify_slide_positions(document)
     result = verify_output(file_path)
     with file_path.open("rb") as stream:
         if stream.read(5) != b"%PDF-":

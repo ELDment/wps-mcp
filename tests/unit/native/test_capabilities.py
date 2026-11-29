@@ -11,14 +11,13 @@ from wps_mcp.presentation import charts, connectors, slideshow
 from wps_mcp.presentation import smart_art as smartart
 
 
-def test_macos_chart_data_rejection_precedes_navigation_and_workbook_access(
+def test_macos_chart_data_rejection_precedes_workbook_access(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chart = Mock(spec=JsObject)
     resolve = Mock(return_value=SimpleNamespace(Chart=chart))
-    navigate, workbook = Mock(), Mock()
+    workbook = Mock()
     monkeypatch.setattr(charts, "_get_chart_shape", resolve)
-    monkeypatch.setattr(charts, "goto_slide", navigate)
     monkeypatch.setattr(charts, "chart_workbook", workbook)
     params = charts.SetChartDataInput.model_validate(
         {
@@ -30,8 +29,7 @@ def test_macos_chart_data_rejection_precedes_navigation_and_workbook_access(
     )
     with pytest.raises(NotImplementedError, match="ChartData.Workbook"):
         charts.set_chart_data(params)
-    resolve.assert_called_once_with(params, navigate=False)
-    navigate.assert_not_called()
+    resolve.assert_called_once_with(params)
     workbook.assert_not_called()
     assert chart.mock_calls == []
 
@@ -63,7 +61,6 @@ def test_macos_chart_creation_does_not_activate_embedded_editor(
     shapes = session.get_document.return_value.Slides.return_value.Shapes
     shapes.AddChart2.return_value = Mock(Chart=chart)
     monkeypatch.setattr(charts, "get_session", Mock(return_value=session))
-    monkeypatch.setattr(charts, "goto_slide", Mock())
     charts.add_chart(charts.AddChartInput(slide_index=1))
     chart.ChartData.Activate.assert_not_called()
 
@@ -72,7 +69,6 @@ def test_macos_chart_creation_does_not_activate_embedded_editor(
 def connector_session(monkeypatch: pytest.MonkeyPatch) -> Mock:
     session = Mock()
     monkeypatch.setattr(connectors, "get_session", Mock(return_value=session))
-    monkeypatch.setattr(connectors, "goto_slide", Mock())
     return session
 
 

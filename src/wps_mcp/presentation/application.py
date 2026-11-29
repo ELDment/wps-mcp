@@ -7,16 +7,15 @@ from typing import Literal
 
 from pydantic import Field
 
-from wps_mcp.errors import native_errors
+from wps_mcp.errors import DocumentNotFoundError, native_errors
 from wps_mcp.models import DocumentInput, InputModel, JsonObject
+from wps_mcp.native.objects import capabilities_for
 from wps_mcp.native.runtime import get_session
 from wps_mcp.presentation.constants import (
     PP_SELECTION_NONE,
     PP_SELECTION_SHAPES,
     PP_SELECTION_SLIDES,
     PP_SELECTION_TEXT,
-    VIEW_TYPE_MAP,
-    VIEW_TYPE_NAMES,
     WINDOW_STATE_NAMES,
 )
 from wps_mcp.protocol.definitions import tool
@@ -89,6 +88,7 @@ def set_view(params: SetViewInput) -> JsonObject:
     window = get_session("wpp").get_window()
     if window is None:
         raise RuntimeError("No WPS Presentation window is available.")
+    views = capabilities_for(window).presentation_views
     if params.view_type is not None:
         vt_key = (
             params.view_type.strip()
@@ -96,17 +96,22 @@ def set_view(params: SetViewInput) -> JsonObject:
             .replace(" ", "_")
             .replace("-", "_")
         )
-        if vt_key not in VIEW_TYPE_MAP:
+        if vt_key not in views:
             raise ValueError(f"Unknown view_type '{params.view_type}'")
-        window.ViewType = VIEW_TYPE_MAP[vt_key]
+        window.ViewType = views[vt_key]
     if params.zoom is not None:
         window.View.Zoom = params.zoom
     current_view_type = window.ViewType
     current_zoom = window.View.Zoom
     result = {
         "success": True,
-        "view_type": VIEW_TYPE_NAMES.get(
-            current_view_type, f"Unknown({current_view_type})"
+        "view_type": next(
+            (
+                name
+                for name, value in views.items()
+                if value == current_view_type
+            ),
+            f"Unknown({current_view_type})",
         ),
         "view_type_id": current_view_type,
         "zoom": current_zoom,
@@ -138,7 +143,7 @@ class SetWindowStateInput(InputModel):
     operation="info",
 )
 def get_app_info(params: InputModel) -> JsonObject:
-    """Read version, visibility, window state and deck count."""
+    """Read the active editor presentation and the default tool target."""
     session = get_session("wpp")
     app = session.get_application()
     result: JsonObject = {
@@ -148,11 +153,20 @@ def get_app_info(params: InputModel) -> JsonObject:
         "window_state": WINDOW_STATE_NAMES.get(app.WindowState, "unknown"),
         "presentations_count": app.Presentations.Count,
         "active_presentation": None,
+        "active_presentation_full_name": None,
+        "target_presentation": None,
     }
-    if app.Presentations.Count:
+    if result["presentations_count"]:
+        window = app.ActiveWindow if app.Windows.Count else None
+        if window is not None:
+            active = window.Presentation
+            result["active_presentation"] = str(active.Name)
+            result["active_presentation_full_name"] = str(active.FullName)
         try:
-            result["active_presentation"] = session.get_document().Name
-        except (ValueError, RuntimeError) as error:
+            result["target_presentation"] = str(
+                session.get_document().FullName
+            )
+        except DocumentNotFoundError as error:
             result["selection_warning"] = str(error)
     return result
 

@@ -33,7 +33,11 @@ class AutoProcessInput(ProcessInput):
 
 
 def echo_input(params: ProcessInput) -> JsonObject:
-    return {"value": params.value, "document": CALL_DOCUMENT.get()}
+    return {
+        "value": params.value,
+        "document": CALL_DOCUMENT.get(),
+        "operation": CALL_OPERATION.get(),
+    }
 
 
 def echo_bytes(params: ProcessInput) -> bytes:
@@ -169,14 +173,21 @@ def test_dispatch_revalidates_and_restores_document_context(
     registered_runtime: Runtime,
 ) -> None:
     token = CALL_DOCUMENT.set("outer.docx")
+    operation_token = CALL_OPERATION.set("outer/call")
     try:
         response = host.dispatch(request(), registered_runtime, "writer")
         assert response == {
             "id": 7,
-            "result": {"value": "中文😀", "document": "selected.docx"},
+            "result": {
+                "value": "中文😀",
+                "document": "selected.docx",
+                "operation": "test_process/echo_input",
+            },
         }
         assert CALL_DOCUMENT.get() == "outer.docx"
+        assert CALL_OPERATION.get() == "outer/call"
     finally:
+        CALL_OPERATION.reset(operation_token)
         CALL_DOCUMENT.reset(token)
 
 
@@ -280,7 +291,11 @@ def test_host_serves_registered_call_then_stops_on_close(
         host.serve(child, "writer")
         assert transport.receive_message(parent) == {
             "id": 7,
-            "result": {"value": "中文😀", "document": "selected.docx"},
+            "result": {
+                "value": "中文😀",
+                "document": "selected.docx",
+                "operation": "test_process/echo_input",
+            },
         }
 
 

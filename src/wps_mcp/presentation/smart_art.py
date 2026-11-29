@@ -11,12 +11,13 @@ from pydantic import Field
 
 from wps_mcp.common.colors import RgbColor, hex_to_int
 from wps_mcp.common.text import font_size_warning
-from wps_mcp.models import DocumentInput, InputModel, JsonObject, NativeObject
+from wps_mcp.models import InputModel, JsonObject, NativeObject
 from wps_mcp.native.objects import capabilities_for, is_optional_member_error
 from wps_mcp.native.runtime import get_session
 from wps_mcp.presentation.constants import MSO_FALSE, MSO_SMART_ART, MSO_TRUE
 from wps_mcp.presentation.shapes.lookup import resolve_shape as _get_shape
 from wps_mcp.presentation.shapes.models import ShapeReference
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 
@@ -45,10 +46,9 @@ def _resolve_layout(app: NativeObject, layout_name: str) -> NativeObject:
     )
 
 
-class AddSmartArtInput(DocumentInput):
+class AddSmartArtInput(SlideTargetInput):
     """Input for adding a SmartArt graphic to a slide."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     layout_name: str | None = Field(
         default=None,
         description="Exact or partial layout name, "
@@ -95,10 +95,9 @@ class AddSmartArtInput(DocumentInput):
     )
 
 
-class ModifySmartArtInput(DocumentInput):
+class ModifySmartArtInput(SlideTargetInput):
     """Choose edits for a SmartArt node or the entire diagram."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     shape_name_or_index: ShapeReference = Field(
         ...,
         description="Shape name or one-based index; "
@@ -269,7 +268,7 @@ def add_smartart(params: AddSmartArtInput) -> JsonObject:
         )
     ):
         capabilities_for(pres).require("smartart_nodes")
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     if params.layout_name:
         layout = _resolve_layout(app, params.layout_name)
     else:
@@ -339,7 +338,7 @@ def modify_smartart(params: ModifySmartArtInput) -> JsonObject:
     """Edit a SmartArt node or apply a diagram-wide style."""
     app = get_session("wpp").get_application()
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     shape = _get_shape(slide, params.shape_name_or_index)
     if shape.Type != MSO_SMART_ART:
         raise ValueError(f"Shape '{shape.Name}' is not a SmartArt graphic")

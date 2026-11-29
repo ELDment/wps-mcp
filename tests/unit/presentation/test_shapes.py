@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from wps_mcp.presentation import pictures
+from wps_mcp.presentation import access, pictures
 from wps_mcp.presentation import styles as style
 from wps_mcp.presentation.constants import MSO_GROUP, MSO_PICTURE
 from wps_mcp.presentation.shapes import lookup as shape_lookup
@@ -53,9 +53,8 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         get_application=Mock(),
         activate_window=Mock(),
     )
-    for module in (shapes, pictures, style):
+    for module in (access, shapes, pictures, style):
         monkeypatch.setattr(module, "get_session", lambda component: session)
-        monkeypatch.setattr(module, "goto_slide", Mock())
     return SimpleNamespace(
         first=first, second=second, slide=slide, session=session
     )
@@ -87,7 +86,7 @@ def test_duplicate_child_names_require_group_path() -> None:
         shape_lookup.resolve_shape(slide, "Child")
     assert shape_lookup.resolve_shape(slide, "Right/Child") is second
     with pytest.raises(ValueError, match="top-level"):
-        shape_lookup.require_top_level(slide, ["Right/Child"], 1, "align")
+        shape_lookup.require_top_level(slide, ["Right/Child"], "align")
 
 
 def test_exact_top_level_name_takes_precedence() -> None:
@@ -225,6 +224,34 @@ def test_selection_resolves_every_name_before_selecting(
     environment.session.activate_window.assert_not_called()
 
 
+def test_copy_shape_reports_destination_after_slide_insertion(
+    environment: SimpleNamespace,
+) -> None:
+    destination = make_slide([])
+    destination.SlideIndex = 2
+    pasted = Mock(Name="Copy")
+    destination.Shapes.Paste.return_value.return_value = pasted
+    pages = [environment.slide, destination]
+    slides = environment.session.get_document().Slides
+    slides.side_effect = lambda index: pages[index - 1]
+    slides.Count = len(pages)
+
+    def insert_slide() -> None:
+        pages.insert(1, make_slide([]))
+        destination.SlideIndex = 3
+        slides.Count = len(pages)
+
+    environment.first.Copy = Mock(side_effect=insert_slide)
+    result = shapes.copy_shape_to_slide(
+        shape_models.CopyShapeToSlideInput(
+            src_slide_index=1, shape_name_or_index="First", dst_slide_index=2
+        )
+    )
+    assert result["destination_slide"] == 3
+    destination.Shapes.Paste.assert_called_once_with()
+    pages[1].Shapes.Paste.assert_not_called()
+
+
 def test_crop_probe_restores_temporary_native_state(
     environment: SimpleNamespace,
 ) -> None:
@@ -252,6 +279,24 @@ def test_crop_probe_restores_temporary_native_state(
     assert vars(shape.PictureFormat) == dict(
         CropLeft=1, CropRight=2, CropTop=3, CropBottom=4
     )
+
+
+def test_picture_format_with_mixed_transparency(
+    environment: SimpleNamespace,
+) -> None:
+    shape = environment.first
+    shape.Type = MSO_PICTURE
+    shape.PictureFormat = SimpleNamespace(
+        TransparentBackground=-2, ColorType=-2, Contrast=0.6
+    )
+    result = pictures.set_picture_format(
+        pictures.SetPictureFormatInput(
+            slide_index=1, shape_name_or_index=shape.Name, brightness=0.4
+        )
+    )
+    assert result["brightness"] == 0.4
+    assert result["transparent_background"] is None
+    assert result["transparent_color_hex"] is None
 
 
 def test_temporary_style_shape_is_deleted_when_operation_fails() -> None:
@@ -367,7 +412,7 @@ def test_local_and_downloaded_pictures_share_dimension_rules(
     )
 
 
-def test_access_validates_slide_and_shape_before_navigation(
+def test_access_resolves_slide_and_shape_without_a_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from wps_mcp.presentation import access
@@ -375,13 +420,10 @@ def test_access_validates_slide_and_shape_before_navigation(
     slide = make_slide([make_shape("Body")])
     presentation = SimpleNamespace(Slides=Mock(Count=1, return_value=slide))
     session = SimpleNamespace(get_document=Mock(return_value=presentation))
-    navigate = Mock()
     monkeypatch.setattr(access, "get_session", lambda component: session)
-    monkeypatch.setattr(access, "goto_slide", navigate)
     with pytest.raises(ValueError, match="out of range"):
-        access.get_slide(2, "chosen.pptx", navigate=True)
+        access.get_slide(2, "chosen.pptx")
     presentation.Slides.assert_not_called()
-    navigate.assert_not_called()
     with pytest.raises(shape_lookup.ShapeNotFoundError):
         access.get_shape(
             shape_models.ShapeInput(
@@ -390,7 +432,6 @@ def test_access_validates_slide_and_shape_before_navigation(
                 shape_name_or_index="missing",
             )
         )
-    navigate.assert_not_called()
     shape = access.get_shape(
         shape_models.ShapeInput(
             document="chosen.pptx",
@@ -400,4 +441,3 @@ def test_access_validates_slide_and_shape_before_navigation(
     )
     assert shape.Name == "Body"
     session.get_document.assert_called_with("chosen.pptx")
-    navigate.assert_called_once_with(1)

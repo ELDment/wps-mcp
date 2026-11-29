@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, PropertyMock
 from zipfile import ZipFile
 
 import pytest
@@ -18,10 +18,14 @@ from pydantic import ValidationError
 from wps_mcp.common import files, paths
 from wps_mcp.documents import exports as document_export
 from wps_mcp.documents import models, service
-from wps_mcp.errors import UnknownOutcomeError
-from wps_mcp.native import macos
+from wps_mcp.errors import NativeError, UnknownOutcomeError, WpsError
+from wps_mcp.native import macos, windows
 from wps_mcp.native.components import SPECS
+from wps_mcp.native.session import LocalSession
+from wps_mcp.native.slide_order import SlideOrders
 from wps_mcp.native.worker import StaWorker
+from wps_mcp.presentation import documents as presentations
+from wps_mcp.presentation import slides
 
 
 @pytest.fixture
@@ -41,6 +45,9 @@ def session(
         get_document=Mock(return_value=document),
         get_documents=Mock(return_value=[document]),
         get_application=Mock(return_value=application),
+    )
+    current.close_presentation = LocalSession.close_presentation.__get__(
+        current
     )
     monkeypatch.setattr(service, "get_session", lambda component: current)
     monkeypatch.setattr(
@@ -445,6 +452,45 @@ def test_failed_wpp_close_restores_dirty_state(
     document.Close.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ("verify", "exit_checks"),
+    [
+        (False, []),
+        (True, [False, False]),
+        (True, [True]),
+        (True, [False, True]),
+    ],
+)
+def test_disconnected_close_reports_unconfirmed_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    session: SimpleNamespace,
+    verify: bool,
+    exit_checks: list[bool],
+) -> None:
+    document = session.get_document()
+    exited = Mock(side_effect=exit_checks)
+    session.close_presentation = windows.ComSession("wpp").close_presentation
+    monkeypatch.setattr(
+        windows, "_observe_last_window_exit", Mock(return_value=exited)
+    )
+    failed = session.get_documents if verify else document.Close
+    failed.side_effect = NativeError("RPC failed", -2147023170)
+    params = models.CloseInput(component="wpp", discard_changes=True)
+    if any(exit_checks):
+        assert service.close_document(params) == {"closed": document.FullName}
+        assert session.target_name is None
+    else:
+        with pytest.raises(UnknownOutcomeError) as info:
+            service.close_document(params)
+        stage = "post-close verification" if verify else "Close()"
+        assert stage in str(info.value)
+        assert session.target_name == document.FullName
+        assert document.Saved is False
+    assert exited.call_count == len(exit_checks)
+    assert session.get_documents.called == (verify and not exit_checks[0])
+    document.Close.assert_called_once_with()
+
+
 def test_successful_close_clears_target(session: SimpleNamespace) -> None:
     expected = session.target_name
     session.get_documents = lambda: []
@@ -591,6 +637,88 @@ def test_presentation_create_preserves_size_and_target_options(
     assert result["activated"] is True
     assert presentation_session.target_name == document.FullName
     document.Windows(1).Activate.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["renamed", "unreadable", "unknown"])
+def test_failed_save_as_protects_positional_wpp_calls(
+    presentation_session: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    session = Mock(wraps=presentation_session)
+    presentation_session.get_application = presentation_session.connect
+    monkeypatch.setattr(presentations, "get_session", lambda _: session)
+    monkeypatch.setattr(slides, "get_session", lambda _: session)
+    deck = session.get_document()
+    original = deck.FullName
+    name = PropertyMock(return_value=original)
+    monkeypatch.setattr(type(deck), "FullName", name, raising=False)
+    deck.Slides.Count = 1
+    page = deck.Slides(1)
+    page.SlideIndex, page.SlideID = 1, 101
+    page.NotesPage.Shapes.Placeholders(2).TextFrame.TextRange.Text = ""
+    deck.Slides.Item.return_value = page
+    orders = SlideOrders()
+    listing = presentations.PresentationInput()
+
+    def list_slides() -> None:
+        orders.run(
+            session,
+            "wps_ppt_slides/list",
+            listing,
+            lambda: slides.list_slides(listing),
+        )
+
+    list_slides()
+    destination = tmp_path / "renamed.pptx"
+    params = models.SaveInput(
+        component="wpp",
+        file_path=str(tmp_path / "unused" / ".." / destination.name),
+    )
+
+    def fail_save(path: str, file_format: int) -> None:
+        assert path == str(destination)
+        if failure == "unknown":
+            raise UnknownOutcomeError("SaveAs still running")
+        name.return_value = path
+        if failure == "unreadable":
+            name.side_effect = RuntimeError("Document disconnected")
+        raise RuntimeError("SaveAs failed after rename")
+
+    deck.SaveAs.side_effect = fail_save
+    with pytest.raises((UnknownOutcomeError, RuntimeError), match="save"):
+        orders.run(
+            session,
+            "wps_documents/save",
+            params,
+            lambda: service.save_document(params),
+        )
+    deck.SaveAs.assert_called_once()
+    name.side_effect = None
+    edit = slides.SetSlideHiddenInput(slide_index=1, hidden=True)
+
+    def hide_slide() -> None:
+        orders.run(
+            session,
+            "wps_ppt_slides/set_hidden",
+            edit,
+            lambda: slides.set_slide_hidden(edit),
+        )
+
+    if failure == "renamed":
+        hide_slide()
+        page.SlideID = 102
+    else:
+        name.return_value = original
+        with pytest.raises(WpsError, match="Refresh the list"):
+            hide_slide()
+    name.return_value = str(destination)
+    with pytest.raises(WpsError, match="Refresh the list"):
+        hide_slide()
+    list_slides()
+    hide_slide()
+    assert page.SlideShowTransition.Hidden == -1
 
 
 def test_template_copy_retains_dimensions_and_can_leave_target_unchanged(

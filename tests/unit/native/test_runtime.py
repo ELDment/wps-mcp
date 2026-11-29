@@ -1,6 +1,8 @@
 """Exercise native ownership and cancellation without launching WPS."""
 
 import ntpath
+import subprocess
+import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -8,6 +10,7 @@ from threading import Event, get_ident
 from types import SimpleNamespace
 from typing import Literal, TypedDict
 from unittest.mock import Mock
+from uuid import uuid4
 
 import anyio
 import pytest
@@ -17,14 +20,91 @@ from wps_mcp.errors import (
     OperationTimeoutError,
     WpsError,
 )
-from wps_mcp.models import Component
-from wps_mcp.native import selection
-from wps_mcp.native.context import CALL_DOCUMENT
+from wps_mcp.models import Component, DocumentInput
+from wps_mcp.native import selection, windows
+from wps_mcp.native.context import CALL_DOCUMENT, CALL_OPERATION
+from wps_mcp.native.linux import RpcSession
+from wps_mcp.native.macos import MacSession
 from wps_mcp.native.runtime import Runtime, get_runtime
 from wps_mcp.native.selection import select_document
+from wps_mcp.native.session import LocalSession
 from wps_mcp.native.state import ensure_plain_result, temporary_attributes
 from wps_mcp.native.windows import ComSession
 from wps_mcp.native.worker import StaWorker, run_offloaded
+from wps_mcp.presentation.target import SlideTargetInput
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_wpp_finds_its_own_native_document_window(
+    monkeypatch: pytest.MonkeyPatch, matches: bool
+) -> None:
+    target = object()
+    window = SimpleNamespace(
+        HWND=Mock(side_effect=AttributeError("HWND")), _oleobj_=target
+    )
+    gui = Mock()
+    gui.error = OSError
+    gui.EnumWindows.side_effect = lambda visit, arg: visit(1, arg)
+    gui.EnumChildWindows.side_effect = lambda root, visit, arg: [
+        visit(hwnd, arg) for hwnd in (10, 20, 30)
+    ]
+    gui.GetClassName.side_effect = ["PP12FrameClass", "mdiClass", "mdiClass"]
+    gui.SendMessageTimeout.side_effect = [(1, 200), (1, 300)]
+    com = Mock()
+    com.com_error = OSError
+    com.ObjectFromLresult.side_effect = [
+        object(),
+        target if matches else object(),
+    ]
+    modules = {"win32gui": gui, "pythoncom": com, "win32con": Mock()}
+    monkeypatch.setattr(windows, "import_module", modules.__getitem__)
+
+    assert windows._document_hwnd(window) == (30 if matches else None)
+    assert [
+        call.args[0] for call in gui.SendMessageTimeout.call_args_list
+    ] == [
+        20,
+        30,
+    ]
+
+
+@pytest.mark.parametrize("backend", [ComSession, MacSession, RpcSession])
+def test_backend_rejects_replaced_slide_before_write(
+    backend: type[LocalSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = (
+        ComSession("wpp", scope=nullcontext)
+        if backend is ComSession
+        else backend("wpp")
+    )
+    deck = Mock(FullName="test.pptx")
+    deck.Slides.Count = 1
+    deck.Slides.return_value = Mock(SlideIndex=1, SlideID=257)
+    deck.Slides.Item.side_effect = deck.Slides
+    monkeypatch.setattr(session, "get_document", Mock(return_value=deck))
+    operation = CALL_OPERATION.set("wps_ppt_slides/list")
+    try:
+        session.execute(
+            lambda params: {
+                "full_name": deck.FullName,
+                "slides_count": 1,
+                "slides": [{"index": 1, "slide_id": 257}],
+            },
+            DocumentInput(),
+        )
+        CALL_OPERATION.set("wps_ppt_shapes/delete")
+        params = SlideTargetInput(slide_index=1)
+        write = Mock(return_value=None)
+        session.execute(write, params)
+        write.assert_called_once_with(params)
+
+        deck.Slides.return_value = Mock(SlideIndex=1, SlideID=258)
+        with pytest.raises(WpsError, match="Slide order changed"):
+            session.execute(write, params)
+        write.assert_called_once_with(params)
+    finally:
+        CALL_OPERATION.reset(operation)
+        session.close()
 
 
 class WorkerTimeouts(TypedDict, total=False):
@@ -124,6 +204,44 @@ def test_pending_queue_timeout_prevents_mutation() -> None:
         assert applied == []
     finally:
         worker.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named mutex")
+def test_wpp_waits_across_processes_without_replaying_expired_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = rf"Local\wps-mcp-test-{uuid4()}"
+    monkeypatch.setattr(windows, "_WPP_MUTEX", name)
+    holder = (
+        "import sys, win32event; "
+        "handle = win32event.CreateMutex(None, True, sys.argv[1]); "
+        "print('held', flush=True); sys.stdin.readline()"
+    )
+    wpp = ComSession("wpp", scope=nullcontext, queue_timeout=0.1)
+    applied: list[str] = []
+    try:
+        with subprocess.Popen(
+            [sys.executable, "-c", holder, name],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as owner:
+            try:
+                assert owner.stdout and owner.stdout.readline() == "held\n"
+                with pytest.raises(OperationTimeoutError, match="before"):
+                    wpp.execute(applied.append, "expired")
+                for component in ("writer", "et"):
+                    session = ComSession(component, scope=nullcontext)
+                    try:
+                        session.execute(applied.append, component)
+                    finally:
+                        assert session.close()
+            finally:
+                owner.communicate("\n", timeout=5)
+        wpp.execute(applied.append, "completed")
+        assert applied == ["writer", "et", "completed"]
+    finally:
+        assert wpp.close()
 
 
 def test_exception_traceback_does_not_cross_thread() -> None:

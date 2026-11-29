@@ -10,6 +10,27 @@ from wps_mcp.models import Component, JsonObject
 
 Backend = Literal["com", "rpc", "js"]
 
+_EDITOR_VIEWS = {
+    "slide_master": 2,
+    "notes_page": 3,
+    "handout_master": 4,
+    "notes_master": 5,
+    "outline": 6,
+    "slide_sorter": 7,
+    "title_master": 8,
+}
+VIEW_TYPE_MAP = MappingProxyType({**_EDITOR_VIEWS, "normal": 1, "reading": 10})
+COM_VIEW_TYPE_MAP = MappingProxyType(
+    {
+        **_EDITOR_VIEWS,
+        "slide": 1,
+        "normal": 9,
+        "print_preview": 10,
+        "thumbnails": 11,
+        "master_thumbnails": 12,
+    }
+)
+
 
 Feature = Literal[
     "chart_workbook",
@@ -112,7 +133,7 @@ _CAPABILITIES: Mapping[Feature, Capability] = MappingProxyType(
             ),
         ),
         "delete_first_section": Capability(
-            com=None,
+            com=Limitation("The first section requires move-before-delete"),
             rpc=None,
             js=Limitation("The first section requires move-before-delete"),
         ),
@@ -198,6 +219,21 @@ class BackendCapabilities:
     backend: Backend
     reference_fallback: Literal["empty", "collections"]
     session_scope: str
+
+    @property
+    def presentation_views(self) -> Mapping[str, int]:
+        """Return view names and values understood by this binding."""
+        return COM_VIEW_TYPE_MAP if self.backend == "com" else VIEW_TYPE_MAP
+
+    @property
+    def skip_current_slide_views(self) -> tuple[int, ...]:
+        """Identify editor views that reject a jump to the current slide."""
+        if self.backend == "com":
+            return (
+                COM_VIEW_TYPE_MAP["slide_sorter"],
+                COM_VIEW_TYPE_MAP["normal"],
+            )
+        return ()
 
     def limitation(self, feature: Feature) -> Limitation | None:
         """Reject unknown features instead of implicitly permitting them."""
