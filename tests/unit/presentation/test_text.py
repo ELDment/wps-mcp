@@ -118,6 +118,38 @@ def make_shape(content: str) -> NativeObject:
     )
 
 
+def bind_text_frame(
+    monkeypatch: pytest.MonkeyPatch, shape: NativeObject
+) -> None:
+    frame = (
+        SimpleNamespace(SlideIndex=1, SlideID=101),
+        shape,
+        shape.TextFrame.TextRange,
+    )
+    monkeypatch.setattr(text, "_text_frame_of", lambda params: frame)
+
+
+def bind_text_slide(
+    monkeypatch: pytest.MonkeyPatch, shape: NativeObject
+) -> NativeObject:
+    shapes = Mock(return_value=shape)
+    shapes.Count = 1
+    slide = SimpleNamespace(SlideIndex=1, SlideID=101, Shapes=shapes)
+    slides = Mock(return_value=slide)
+    slides.Count = 1
+    presentation = SimpleNamespace(
+        Slides=slides,
+        PageSetup=SimpleNamespace(SlideWidth=100.0, SlideHeight=100.0),
+    )
+    session = SimpleNamespace(
+        get_document=lambda document=None: presentation, get_application=Mock()
+    )
+    monkeypatch.setattr(text, "get_session", lambda component: session)
+    monkeypatch.setattr(access, "get_session", lambda component: session)
+    monkeypatch.setattr(typography, "get_session", lambda component: session)
+    return slide
+
+
 def test_text_models_preserve_literal_whitespace() -> None:
     params = text_models.SetTextInput(
         slide_index=1, shape_name_or_index=" Body ", text="  x \n"
@@ -244,11 +276,7 @@ def test_set_text_keeps_spaces_and_paragraph_separators(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     shape = make_shape("old")
-    monkeypatch.setattr(
-        text,
-        "_text_frame_of",
-        lambda params: (shape, shape.TextFrame.TextRange),
-    )
+    bind_text_frame(monkeypatch, shape)
     result = text.set_text(
         text_models.SetTextInput(
             slide_index=1, shape_name_or_index="Body", text=" a\r\nb \v"
@@ -262,11 +290,7 @@ def test_runs_keep_separate_boundary_breaks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     shape = make_shape("old")
-    monkeypatch.setattr(
-        text,
-        "_text_frame_of",
-        lambda params: (shape, shape.TextFrame.TextRange),
-    )
+    bind_text_frame(monkeypatch, shape)
     result = text.set_text(
         text_models.SetTextInput(
             slide_index=1,
@@ -286,11 +310,7 @@ def test_formatting_invalid_later_range_leaves_base_unmodified(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     shape = make_shape("a b c")
-    monkeypatch.setattr(
-        text,
-        "_text_frame_of",
-        lambda params: (shape, shape.TextFrame.TextRange),
-    )
+    bind_text_frame(monkeypatch, shape)
     apply = Mock()
     monkeypatch.setattr(text, "apply_text_format", apply)
     params = text_models.FormatTextRangeInput(
@@ -351,14 +371,7 @@ def test_replace_original_matches_once(
     count: int,
 ) -> None:
     shape = make_shape(content)
-    slide = SimpleNamespace(Shapes=Mock(return_value=shape))
-    slide.Shapes.Count = 1
-    slides = Mock(return_value=slide)
-    slides.Count = 1
-    session = SimpleNamespace(
-        get_document=lambda: SimpleNamespace(Slides=slides)
-    )
-    monkeypatch.setattr(text, "get_session", lambda component: session)
+    bind_text_slide(monkeypatch, shape)
     result = text.find_replace_text(
         text_models.FindReplaceTextInput(
             find_text="a", replace_text=replacement
@@ -377,14 +390,13 @@ def test_find_dry_run_preserves_text_and_reports_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     shape = make_shape(" a a ")
-    slide = SimpleNamespace(Shapes=Mock(return_value=shape))
-    slide.Shapes.Count = 1
-    slides = Mock(return_value=slide)
-    slides.Count = 1
-    session = SimpleNamespace(
-        get_document=lambda: SimpleNamespace(Slides=slides)
-    )
-    monkeypatch.setattr(text, "get_session", lambda component: session)
+    slide = bind_text_slide(monkeypatch, shape)
+
+    def get_shape(_: int) -> NativeObject:
+        slide.SlideIndex = 2
+        return shape
+
+    slide.Shapes.side_effect = get_shape
     result = text.find_replace_text(
         text_models.FindReplaceTextInput(
             find_text="a",
@@ -394,6 +406,10 @@ def test_find_dry_run_preserves_text_and_reports_context(
         )
     )
     assert result["mode"] == "find"
+    assert all(
+        (match["slide_index"], match["slide_id"]) == (2, 101)
+        for match in result["matches"]
+    )
     assert result["matches"][0]["context"] == " [a] "
     assert shape.TextFrame.TextRange.Text == " a a "
     assert not shape.TextFrame.TextRange.writes
@@ -517,27 +533,6 @@ def test_unknown_theme_and_empty_update_raise() -> None:
         themes.set_theme_colors(themes.SetThemeColorsInput())
 
 
-def typography_session(
-    monkeypatch: pytest.MonkeyPatch, shape: NativeObject
-) -> None:
-    shapes = Mock(return_value=shape)
-    shapes.Count = 1
-    slides = Mock(return_value=SimpleNamespace(Shapes=shapes))
-    slides.Count = 1
-    presentation = SimpleNamespace(
-        Slides=slides,
-        PageSetup=SimpleNamespace(SlideWidth=100.0, SlideHeight=100.0),
-    )
-    session = SimpleNamespace(
-        get_document=lambda document=None: presentation, get_application=Mock()
-    )
-    monkeypatch.setattr(text, "get_session", lambda component: session)
-    monkeypatch.setattr(access, "get_session", lambda component: session)
-    monkeypatch.setattr(access, "goto_slide", lambda index: None)
-    monkeypatch.setattr(typography, "get_session", lambda component: session)
-    monkeypatch.setattr(typography, "goto_slide", lambda index: None)
-
-
 def test_typography_restores_autosize_after_measurement_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -553,7 +548,13 @@ def test_typography_restores_autosize_after_measurement_failure(
         MarginTop=0.0,
         MarginBottom=0.0,
     )
-    typography_session(monkeypatch, shape)
+    slide = bind_text_slide(monkeypatch, shape)
+
+    def moved_shape(_: int) -> NativeObject:
+        slide.SlideIndex = 2
+        return shape
+
+    slide.Shapes.side_effect = moved_shape
     monkeypatch.setattr(
         typography, "_short_lines", lambda current, characters, words: []
     )
@@ -562,6 +563,8 @@ def test_typography_restores_autosize_after_measurement_failure(
         shape.TextFrame2.AutoSize == typography.PP_AUTO_SIZE_TEXT_TO_FIT_SHAPE
     )
     assert result["issues"][0]["type"] == "measurement_unavailable"
+    assert result["issues"][0]["slide_index"] == 2
+    assert result["issues"][0]["slide_id"] == 101
 
 
 def test_typography_restores_width_after_fix_measurement_failure(
@@ -575,7 +578,7 @@ def test_typography_restores_width_after_fix_measurement_failure(
         MarginTop=0.0,
         MarginBottom=0.0,
     )
-    typography_session(monkeypatch, shape)
+    bind_text_slide(monkeypatch, shape)
     check_lines = Mock(
         side_effect=[
             [{"type": "widow", "line_text": "a"}],
@@ -599,7 +602,7 @@ def test_typography_keeps_width_fix_inside_slide(
         MarginTop=0.0,
         MarginBottom=0.0,
     )
-    typography_session(monkeypatch, shape)
+    bind_text_slide(monkeypatch, shape)
     check_lines = Mock(
         side_effect=[
             [{"type": "widow", "line_text": "a"}],
@@ -650,7 +653,7 @@ def test_markdown_export_creates_directory_and_uses_crlf(
         lambda component: SimpleNamespace(get_document=lambda: presentation),
     )
     monkeypatch.setattr(
-        text, "slide_to_markdown", lambda slide, index: " first\nsecond "
+        text, "slide_to_markdown", lambda slide: " first\nsecond "
     )
     output = tmp_path / "nested" / "deck.md"
     result = text.get_all_text(
@@ -659,6 +662,24 @@ def test_markdown_export_creates_directory_and_uses_crlf(
     assert output.read_bytes() == b" first\r\nsecond "
     assert isinstance(result, dict)
     assert result["slide_count"] == 1
+
+
+def test_markdown_labels_the_bound_slide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slide = Mock(SlideIndex=3, SlideID=102)
+    slide.Shapes.Count = 0
+    slide.SlideShowTransition.Hidden = False
+    deck = Mock()
+    deck.Slides.Count = 3
+    deck.Slides.return_value = slide
+    monkeypatch.setattr(
+        text,
+        "get_session",
+        lambda _: SimpleNamespace(get_document=lambda: deck),
+    )
+    result = text.get_all_text(text_models.GetAllTextInput(slide_indices=[2]))
+    assert result == "== Slide 3 ==\n<!-- slide_id: 102 -->\n(no text)"
 
 
 def test_headers_footers_keep_text_and_enable_auto_date(
@@ -743,11 +764,7 @@ def test_set_text_replaces_complete_emoji(
     monkeypatch: pytest.MonkeyPatch, search: bool
 ) -> None:
     shape = make_shape("A😀B中文")
-    monkeypatch.setattr(
-        text,
-        "_text_frame_of",
-        lambda params: (shape, shape.TextFrame.TextRange),
-    )
+    bind_text_frame(monkeypatch, shape)
     fields = {"search_text": "😀"} if search else {"start": 2, "length": 2}
     params = text_models.SetTextInput.model_validate(
         {
@@ -773,7 +790,7 @@ def test_emoji_run_keeps_following_run_format_at_native_position(
 ) -> None:
     shape = make_shape("old")
     native = shape.TextFrame.TextRange
-    monkeypatch.setattr(text, "_text_frame_of", lambda params: (shape, native))
+    bind_text_frame(monkeypatch, shape)
     result = text.set_text(
         text_models.SetTextInput(
             slide_index=1,
@@ -805,11 +822,7 @@ def test_format_text_search_after_emoji_targets_correct_characters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     shape = make_shape("A😀B中文")
-    monkeypatch.setattr(
-        text,
-        "_text_frame_of",
-        lambda params: (shape, shape.TextFrame.TextRange),
-    )
+    bind_text_frame(monkeypatch, shape)
     result = text.format_text_range(
         text_models.FormatTextRangeInput(
             slide_index=1,
@@ -841,7 +854,7 @@ def test_emoji_dry_run_context_uses_complete_python_characters(
     context: str,
 ) -> None:
     shape = make_shape("A😀B中文")
-    typography_session(monkeypatch, shape)
+    bind_text_slide(monkeypatch, shape)
     result = text.find_replace_text(
         text_models.FindReplaceTextInput(
             find_text=needle,
@@ -878,7 +891,7 @@ def test_emoji_replacements_keep_native_offsets_and_context(
     spans: list[tuple[int, int]],
 ) -> None:
     shape = make_shape(content)
-    typography_session(monkeypatch, shape)
+    bind_text_slide(monkeypatch, shape)
     result = text.find_replace_text(
         text_models.FindReplaceTextInput(
             find_text=needle,
@@ -907,7 +920,7 @@ def test_typography_converts_python_break_to_native_offset(
         MarginTop=0.0,
         MarginBottom=0.0,
     )
-    typography_session(monkeypatch, shape)
+    bind_text_slide(monkeypatch, shape)
     line_issue = {
         "type": "widow",
         "line_text": "中",

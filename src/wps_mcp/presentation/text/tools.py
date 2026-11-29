@@ -9,7 +9,8 @@ from wps_mcp.common.paths import local_path
 from wps_mcp.common.text import normalize_text
 from wps_mcp.models import JsonObject, NativeObject
 from wps_mcp.native.runtime import get_session
-from wps_mcp.presentation.access import get_shape
+from wps_mcp.native.slide_order import slide_at
+from wps_mcp.presentation.access import get_slide_and_shape
 from wps_mcp.presentation.constants import MSO_FALSE, MSO_TRUE, PP_BULLET_NONE
 from wps_mcp.presentation.shapes.lookup import (
     PATH_SEPARATOR,
@@ -62,21 +63,20 @@ def _searchable_shapes(
 
 def _text_frame_of(
     params: ShapeInput,
-) -> tuple[NativeObject, NativeObject]:
+) -> tuple[NativeObject, NativeObject, NativeObject]:
     """Resolve a validated shape and require a native text frame."""
-    shape = get_shape(params)
+    slide, shape = get_slide_and_shape(params)
     if not shape.HasTextFrame:
         raise ValueError(f"Shape {shape.Name!r} does not have a text frame")
-    return shape, shape.TextFrame.TextRange
+    return slide, shape, shape.TextFrame.TextRange
 
 
 @tool("wps_ppt_text", component="wpp", operation="set")
 def set_text(params: SetTextInput) -> JsonObject:
     """Replace text spans or formatted runs using native UTF-16 offsets."""
-    shape, text_range = _text_frame_of(params)
+    slide, shape, text_range = _text_frame_of(params)
     result: JsonObject = {
         "success": True,
-        "slide_index": params.slide_index,
         "shape_name": shape.Name,
         "position_unit": "UTF-16",
     }
@@ -121,6 +121,8 @@ def set_text(params: SetTextInput) -> JsonObject:
     result.update(
         text_length=text_range.Length,
         paragraph_count=text_range.Paragraphs().Count,
+        slide_index=slide.SlideIndex,
+        slide_id=slide.SlideID,
     )
     return result
 
@@ -133,7 +135,7 @@ def set_text(params: SetTextInput) -> JsonObject:
 )
 def get_text(params: GetTextInput) -> JsonObject:
     """Read text, UTF-16 positions, formatting and optional measurements."""
-    shape, text_range = _text_frame_of(params)
+    _, shape, text_range = _text_frame_of(params)
     paragraphs = []
     for index in range(1, text_range.Paragraphs().Count + 1):
         paragraph = text_range.Paragraphs(index)
@@ -182,14 +184,14 @@ def get_text(params: GetTextInput) -> JsonObject:
 @tool("wps_ppt_text", component="wpp", operation="format")
 def format_text(params: FormatTextInput) -> JsonObject:
     """Set font properties on all text in a shape."""
-    shape, _ = _text_frame_of(params)
+    _, shape, _ = _text_frame_of(params)
     return apply_text_format(shape, params)
 
 
 @tool("wps_ppt_text", component="wpp", operation="format_range")
 def format_text_range(params: FormatTextRangeInput) -> JsonObject:
     """Validate all spans before applying font properties in order."""
-    shape, text_range = _text_frame_of(params)
+    _, shape, text_range = _text_frame_of(params)
     specs: Sequence[TextRangeSpec | FormatTextRangeInput] = params.ranges or [
         params
     ]
@@ -221,20 +223,21 @@ def format_text_range(params: FormatTextRangeInput) -> JsonObject:
     return result
 
 
+def _paragraph_target(
+    params: SetParagraphFormatInput | SetBulletInput,
+) -> tuple[NativeObject, NativeObject]:
+    _, shape, text_range = _text_frame_of(params)
+    if params.paragraph_index is None:
+        return shape, text_range
+    if params.paragraph_index > text_range.Paragraphs().Count:
+        raise ValueError("paragraph_index exceeds paragraph count")
+    return shape, text_range.Paragraphs(params.paragraph_index)
+
+
 @tool("wps_ppt_text", component="wpp", operation="paragraph")
 def set_paragraph_format(params: SetParagraphFormatInput) -> JsonObject:
     """Set alignment, spacing, and indentation on one or all paragraphs."""
-    shape, text_range = _text_frame_of(params)
-    if (
-        params.paragraph_index is not None
-        and params.paragraph_index > text_range.Paragraphs().Count
-    ):
-        raise ValueError("paragraph_index exceeds paragraph count")
-    target = (
-        text_range
-        if params.paragraph_index is None
-        else text_range.Paragraphs(params.paragraph_index)
-    )
+    shape, target = _paragraph_target(params)
     paragraph_format = target.ParagraphFormat
     if params.alignment is not None:
         paragraph_format.Alignment = ALIGNMENT_MAP[params.alignment]
@@ -263,17 +266,7 @@ def set_paragraph_format(params: SetParagraphFormatInput) -> JsonObject:
 @tool("wps_ppt_text", component="wpp", operation="bullets")
 def set_bullet(params: SetBulletInput) -> JsonObject:
     """Set list numbering, nesting, font and color overrides."""
-    shape, text_range = _text_frame_of(params)
-    if (
-        params.paragraph_index is not None
-        and params.paragraph_index > text_range.Paragraphs().Count
-    ):
-        raise ValueError("paragraph_index exceeds paragraph count")
-    target = (
-        text_range
-        if params.paragraph_index is None
-        else text_range.Paragraphs(params.paragraph_index)
-    )
+    shape, target = _paragraph_target(params)
     bullet = target.ParagraphFormat.Bullet
     bullet_type = BULLET_TYPE_MAP[params.bullet_type]
     bullet.Visible = MSO_FALSE if bullet_type == PP_BULLET_NONE else MSO_TRUE
@@ -331,7 +324,8 @@ def find_replace_text(params: FindReplaceTextInput) -> JsonObject:
     find_text = normalize_text(params.find_text)
     hits = []
     for index in dict.fromkeys(indices):
-        slide = presentation.Slides(index)
+        slide = slide_at(presentation, index)
+        page_hits = []
         for shape, path in _searchable_shapes(slide, params.include_groups):
             if params.shape_name is not None and params.shape_name not in (
                 shape.Name,
@@ -365,7 +359,6 @@ def find_replace_text(params: FindReplaceTextInput) -> JsonObject:
                     length = utf16_length(replacement)
                     offset += length - original_length
                 hit: JsonObject = {
-                    "slide_index": index,
                     "shape_name": shape.Name,
                     "shape_path": path,
                     "start": start,
@@ -381,7 +374,12 @@ def find_replace_text(params: FindReplaceTextInput) -> JsonObject:
                         + "]"
                         + text[end : end + params.context_chars]
                     )
-                hits.append(hit)
+                page_hits.append(hit)
+        if page_hits:
+            position, identity = slide.SlideIndex, slide.SlideID
+            for hit in page_hits:
+                hit.update(slide_index=position, slide_id=identity)
+            hits.extend(page_hits)
     return {
         "success": True,
         "mode": "find" if find_only else "replace",
@@ -396,7 +394,7 @@ def find_replace_text(params: FindReplaceTextInput) -> JsonObject:
 @tool("wps_ppt_text", component="wpp", operation="frame")
 def set_textframe(params: SetTextframeInput) -> JsonObject:
     """Set auto-fit, margins, wrapping, orientation, and vertical alignment."""
-    shape, _ = _text_frame_of(params)
+    _, shape, _ = _text_frame_of(params)
     frame = shape.TextFrame
     for field, attribute in (
         ("margin_left", "MarginLeft"),
@@ -435,8 +433,7 @@ def get_all_text(params: GetAllTextInput) -> JsonObject | str:
             f"slide_indices exceeds slide count {presentation.Slides.Count}"
         )
     text = "\n\n".join(
-        slide_to_markdown(presentation.Slides(index), index)
-        for index in indices
+        slide_to_markdown(slide_at(presentation, index)) for index in indices
     )
     if params.output_path is None:
         return text

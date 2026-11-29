@@ -25,7 +25,6 @@ def drawing_session(monkeypatch: pytest.MonkeyPatch) -> Mock:
     session = Mock()
     for module in (connectors, freeform, layout, style):
         monkeypatch.setattr(module, "get_session", Mock(return_value=session))
-        monkeypatch.setattr(module, "goto_slide", Mock())
     return session
 
 
@@ -321,6 +320,32 @@ def test_four_three_size_matches_creation_preset(
     assert result["height_points"] == 540
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_background_reports_bound_slide_after_an_insert(
+    drawing_session: Mock, fails: bool
+) -> None:
+    slide = Mock(SlideIndex=2, SlideID=102)
+    drawing_session.get_document().Slides.return_value = slide
+
+    def insert_before_background() -> None:
+        slide.SlideIndex = 3
+        if fails:
+            raise ValueError("native fill rejected")
+
+    slide.Background.Fill.Solid.side_effect = insert_before_background
+    result = layout.set_slide_background(
+        layout.SetSlideBackgroundInput(
+            slide_index=2, fill_type="solid", color="#fff"
+        )
+    )
+    assert (result["slide_index"], result["slide_id"]) == (3, 102)
+    outcome = result["results"][0]
+    assert (outcome["slide_index"], outcome["slide_id"]) == (3, 102)
+    assert outcome["status"] == ("failed" if fails else "success")
+    assert result["slide_indices"] == ([] if fails else [3])
+    assert result["slide_ids"] == ([] if fails else [102])
+
+
 def test_background_rejects_ambiguous_slide_selection(
     drawing_session: Mock,
 ) -> None:
@@ -329,6 +354,21 @@ def test_background_rejects_ambiguous_slide_selection(
             slide_index=1, slide_indices=[2], fill_type="master"
         )
     drawing_session.get_document.assert_not_called()
+
+
+def test_background_keeps_receipt_if_page_disappears(
+    drawing_session: Mock,
+) -> None:
+    slide = Mock(SlideID=102)
+    type(slide).SlideIndex = PropertyMock(side_effect=NativeError("page gone"))
+    drawing_session.get_document().Slides.return_value = slide
+    result = layout.set_slide_background(
+        layout.SetSlideBackgroundInput(slide_index=2, fill_type="master")
+    )
+    assert result["status"] == "success"
+    assert result["slide_id"] == 102
+    assert result["slide_index"] is None
+    assert result["results"][0]["position_warning"] == "page gone"
 
 
 def test_regular_shape_inspection_never_queries_connector_format(

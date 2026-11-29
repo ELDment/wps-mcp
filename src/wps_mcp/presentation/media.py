@@ -10,18 +10,18 @@ from wps_mcp.errors import (
     UnknownOutcomeError,
     WpsUnavailableError,
 )
-from wps_mcp.models import DocumentInput, JsonObject
+from wps_mcp.models import JsonObject
 from wps_mcp.native.runtime import get_session
 from wps_mcp.presentation.constants import MSO_FALSE, MSO_TRUE
 from wps_mcp.presentation.shapes.lookup import resolve_shape
 from wps_mcp.presentation.shapes.models import ShapeReference
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 
-class AddMediaInput(DocumentInput):
+class AddMediaInput(SlideTargetInput):
     """Common audio/video insertion parameters, in points."""
 
-    slide_index: int = Field(ge=1)
     kind: Literal["audio", "video"]
     file_path: str = Field(min_length=1)
     left: float = 100.0
@@ -38,10 +38,9 @@ class AddMediaInput(DocumentInput):
         return self
 
 
-class SetMediaSettingsInput(DocumentInput):
+class SetMediaSettingsInput(SlideTargetInput):
     """Playback settings; all times are milliseconds."""
 
-    slide_index: int = Field(ge=1)
     shape_name_or_index: ShapeReference
     volume: float | None = Field(default=None, ge=0, le=1)
     muted: bool | None = None
@@ -75,7 +74,7 @@ def add_media(params: AddMediaInput) -> JsonObject:
     path = local_path(params.file_path, exists=True)
     if not path.is_file():
         raise ValueError(f"Media path must be a file: {path}")
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     dimensions = () if params.width is None else (params.width, params.height)
     shape = slide.Shapes.AddMediaObject2(
         str(path),
@@ -101,7 +100,7 @@ def add_media(params: AddMediaInput) -> JsonObject:
 )
 def set_media_settings(params: SetMediaSettingsInput) -> JsonObject:
     """Set playback, fades and verified native trim points."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     shape = resolve_shape(slide, params.shape_name_or_index)
     media = shape.MediaFormat
     if params.start_point is not None or params.end_point is not None:

@@ -95,6 +95,21 @@ function documentCollection(id) {
         && state.recipes[recipe.id]
         && state.recipes[recipe.id].kind==='app';
 }
+function slideCollection(id) {
+    var parent=state.recipes[id];
+    return state.collection==='Presentations' && parent
+        && parent.kind==='get' && parent.name==='Slides'
+        && state.recipes[parent.id]
+        && state.recipes[parent.id].kind==='document';
+}
+function itemRecipe(id, args) {
+    if(args.length && documentCollection(id)) return {kind:'document'};
+    if(args.length && slideCollection(id)) return {kind:'slide',id:id};
+    var parent=state.recipes[id];
+    if(args.length && parent && parent.kind==='slideRange')
+        return {kind:'slide',id:parent.id};
+    return {kind:'item',id:id,args:args};
+}
 function property(object, name) {
     if(!(name in object)) throw new Error('Missing native member: '+name);
     var value=object[name];
@@ -103,16 +118,23 @@ function property(object, name) {
         value=Reflect.apply(value,object,[]);
     return value;
 }
+function findSlides(slides, ids) {
+    var wanted=new Set(ids), found=new Map();
+    for(var i=1,n=slides.Count;i<=n && wanted.size;i++) {
+        var slide=slides.Item(i), id=slide.SlideID;
+        if(wanted.delete(id)) found.set(id,slide);
+    }
+    return ids.map(id=>found.get(id)||null);
+}
+function requireSlide(slides, id) {
+    var slide=findSlides(slides,[id])[0];
+    if(!slide) throw new Error('Missing slide: '+id);
+    return slide;
+}
 function readCall(object, owner, name, values) {
     if(!readMethods.includes(name))
         throw new Error('Native call cannot be restored safely: '+name);
-    if(name==='FindBySlideID') {
-        for(var i=1;i<=owner.Count;i++) {
-            var slide=owner.Item(i);
-            if(slide.SlideID===values[0]) return slide;
-        }
-        return null;
-    }
+    if(name==='FindBySlideID') return findSlides(owner,values)[0];
     if(name==='Range' && values.length===2) {
         values=values.map(v=>v && typeof v.Address==='function'
             ?v.Address():v);
@@ -141,7 +163,13 @@ function resolve(id) {
         } else {
             owner=resolve(recipe.id);
             if(recipe.kind==='get') value=property(owner,recipe.name);
-            else if(recipe.kind==='item') {
+            else if(recipe.kind==='slide')
+                value=requireSlide(owner,recipe.slide_id);
+            else if(recipe.kind==='slideRange') {
+                // Creation results are consumed as one-based collections.
+                var ids=recipe.slide_ids;
+                value={Count:ids.length,Item:i=>requireSlide(owner,ids[i-1])};
+            } else if(recipe.kind==='item') {
                 var values=unpack(recipe.args);
                 value=values.length?Reflect.apply(owner.Item,owner,values):owner;
             } else if(recipe.kind==='call')
@@ -162,6 +190,12 @@ function pack(value, owner, name, recipe) {
     if(value===app) recipe={kind:'app'};
     else if(recipe && recipe.kind==='document')
         recipe={kind:'document',full_name:String(value.FullName)};
+    else if(recipe && recipe.kind==='slide') recipe.slide_id=value.SlideID;
+    else if(recipe && recipe.kind==='slideRange') {
+        recipe.slide_ids=[];
+        for(var i=1,n=value.Count;i<=n;i++)
+            recipe.slide_ids.push(value.Item(i).SlideID);
+    }
     var id=state.objects.length;
     state.objects.push(value);state.owners.push(owner);
     state.recipes.push(recipe||null);
@@ -204,6 +238,11 @@ try {
         return pack(property(object,name),object,name,
             recipe);
     }
+    if(command==='findSlides') {
+        var slides=findSlides(object,input.ids);
+        return {kind:'array',value:slides.map(slide=>pack(slide,undefined,
+            undefined,{kind:'slide',id:input.id}))};
+    }
     if(command==='collect') {
         var rows=[];
         for(var i=1;i<=object.Count;i++) {
@@ -233,15 +272,16 @@ try {
             return pack(values.length
                 ?Reflect.apply(object.Item,object,values):object,
                 undefined,undefined,
-                values.length && documentCollection(input.id)
-                    ?{kind:'document'}
-                    :{kind:'item',id:input.id,args:input.args});
+                itemRecipe(input.id,input.args));
         }
         if(readMethods.includes(name)) {
             var value=readCall(object,owner,name,values);
-            return value===null?null:pack(value,undefined,undefined,
-                name==='Item' && documentMethod?{kind:'document'}
-                    :{kind:'call',id:input.id,name:name,args:input.args});
+            var recipe={kind:'call',id:input.id,name:name,args:input.args};
+            if(name==='Item' && ownerId!==null)
+                recipe=itemRecipe(ownerId,input.args);
+            if(name==='FindBySlideID' && slideCollection(ownerId))
+                recipe={kind:'slide',id:ownerId};
+            return value===null?null:pack(value,undefined,undefined,recipe);
         }
         if(name==='Sort' && owner.Worksheet) {
             var sort=owner.Worksheet.Sort;
@@ -254,16 +294,23 @@ try {
             && ownerId!==null && state.recipes[ownerId]
             && state.recipes[ownerId].kind==='document';
         var oldName=saving?String(owner.FullName):null;
-        var result=pack(Reflect.apply(object,owner,values),undefined,undefined,
-            ['Add','Open'].includes(name) && documentMethod
-                ?{kind:'document'}:null);
+        var receipt=null, parent=state.recipes[ownerId];
+        if(['Add','Open'].includes(name) && documentMethod)
+            receipt={kind:'document'};
+        else if(slideCollection(ownerId)) {
+            if(name==='Add' || name==='AddSlide')
+                receipt={kind:'slide',id:ownerId};
+            if(name==='Paste') receipt={kind:'slideRange',id:ownerId};
+        } else if(name==='Duplicate' && parent && parent.kind==='slide')
+            receipt={kind:'slideRange',id:parent.id};
+        var nativeResult=Reflect.apply(object,owner,values);
+        var result=pack(nativeResult,undefined,undefined,receipt);
         if(saving) result.rename={old_name:oldName,
             full_name:String(owner.FullName)};
         return result;
     }
     if(command==='index') return pack(object.Item(input.index),
-        undefined,undefined,documentCollection(input.id)?{kind:'document'}
-            :{kind:'item',id:input.id,args:[input.index]});
+        undefined,undefined,itemRecipe(input.id,[input.index]));
     if(command==='setindex') {
         object.Item(input.index,unpack(input.value));return null;
     }

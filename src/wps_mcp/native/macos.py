@@ -35,7 +35,6 @@ from wps_mcp.native.discovery import (
 from wps_mcp.native.files import temporary_directory
 from wps_mcp.native.javascript import ObjectBridge
 from wps_mcp.native.session import LocalSession
-from wps_mcp.native.state import ensure_plain_result
 from wps_mcp.native.worker import StaWorker
 
 P = ParamSpec("P")
@@ -453,7 +452,7 @@ class MacSession(LocalSession):
             self._bridge = bridge
             failed = False
             try:
-                return ensure_plain_result(function(*args, **kwargs))
+                return self._run_native(function, *args, **kwargs)
             except BaseException:
                 failed = True
                 raise

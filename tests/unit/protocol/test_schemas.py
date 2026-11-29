@@ -17,6 +17,22 @@ def server() -> WpsServer:
     return build_server()
 
 
+def assert_valid_call(
+    server: WpsServer, name: str, params: JsonObject, valid: bool
+) -> None:
+    tool = server._tool_manager.get_tool(name)
+    assert tool is not None
+    arguments = {"params": params}
+    original = tool.fn_metadata.arg_model.model_json_schema()
+    for schema in (original, tool.parameters):
+        assert Draft202012Validator(schema).is_valid(arguments) is valid
+    if valid:
+        tool.fn_metadata.validate_arguments(arguments)
+    else:
+        with pytest.raises(ValidationError):
+            tool.fn_metadata.validate_arguments(arguments)
+
+
 def test_published_schemas_preserve_all_operation_constraints(
     server: WpsServer,
 ) -> None:
@@ -77,13 +93,66 @@ def test_published_schemas_preserve_all_operation_constraints(
 def test_published_schema_accepts_the_same_calls(
     server: WpsServer, name: str, params: JsonObject, valid: bool
 ) -> None:
-    tool = server._tool_manager.get_tool(name)
-    assert tool is not None
-    original = tool.fn_metadata.arg_model.model_json_schema()
-    for schema in (original, tool.parameters):
-        assert (
-            Draft202012Validator(schema).is_valid({"params": params}) is valid
-        )
+    assert_valid_call(server, name, params, valid)
+
+
+@pytest.mark.parametrize(
+    ("group", "base", "cases"),
+    [
+        (
+            "wps_ppt_slideshow",
+            {"operation": "goto"},
+            [
+                ({}, False),
+                ({"slide_index": None, "slide_id": None}, False),
+                ({"slide_index": 1, "slide_id": 257}, False),
+                ({"slide_index": 1}, True),
+                ({"slide_id": 257}, True),
+                ({"slide_index": None, "slide_id": 257}, True),
+                ({"slide_index": 1, "slide_id": None}, True),
+            ],
+        ),
+        (
+            "wps_ppt_slides",
+            {"operation": "move", "new_position": 2},
+            [
+                ({}, False),
+                ({"slide_indices": []}, False),
+                ({"slide_indices": [1], "slide_ids": [257]}, False),
+                ({"slide_indices": [1, 3], "slide_ids": None}, True),
+            ],
+        ),
+        (
+            "wps_ppt_slides",
+            {"operation": "copy"},
+            [
+                ({"slide_index": 1, "slide_id": 257}, False),
+                ({"slide_ids": [257, 258]}, True),
+            ],
+        ),
+        (
+            "wps_ppt_slides",
+            {"operation": "delete"},
+            [
+                ({"from_index": 1}, False),
+                ({"to_index": 2}, False),
+                ({"slide_id": 257, "to_index": 2}, False),
+                ({"slide_id": 257, "from_index": 1, "to_index": 2}, False),
+                ({"slide_ids": [257], "from_index": None}, True),
+                ({"from_index": 1, "to_index": None}, False),
+                ({"from_index": 1, "to_index": 2, "slide_ids": None}, True),
+            ],
+        ),
+    ],
+)
+def test_published_slide_selectors_match_runtime_validation(
+    server: WpsServer,
+    group: str,
+    base: JsonObject,
+    cases: list[tuple[JsonObject, bool]],
+) -> None:
+    for selector, valid in cases:
+        assert_valid_call(server, group, {**base, **selector}, valid)
 
 
 @pytest.mark.parametrize(
@@ -101,24 +170,13 @@ def test_published_schema_accepts_the_same_calls(
 def test_nested_style_schema_retains_validation(
     server: WpsServer, change: JsonObject, valid: bool
 ) -> None:
-    tool = server._tool_manager.get_tool("wps_ppt_style")
-    assert tool is not None
-    arguments = {
-        "params": {
-            "operation": "apply",
-            "slide_index": 1,
-            "shapes": ["Title"],
-            "operations": [change],
-        }
+    params = {
+        "operation": "apply",
+        "slide_index": 1,
+        "shapes": ["Title"],
+        "operations": [change],
     }
-    original = tool.fn_metadata.arg_model.model_json_schema()
-    for schema in (original, tool.parameters):
-        assert Draft202012Validator(schema).is_valid(arguments) is valid
-    if valid:
-        tool.fn_metadata.validate_arguments(arguments)
-    else:
-        with pytest.raises(ValidationError):
-            tool.fn_metadata.validate_arguments(arguments)
+    assert_valid_call(server, "wps_ppt_style", params, valid)
 
 
 @pytest.mark.parametrize("keyword", ["default", "const", "enum", "examples"])

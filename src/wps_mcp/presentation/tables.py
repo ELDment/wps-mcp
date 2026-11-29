@@ -28,8 +28,8 @@ from wps_mcp.presentation.constants import (
     check_dash_style,
     dash_style_value,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.models import ShapeInput
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.presentation.text.enums import (
     ALIGNMENT_MAP,
     VERTICAL_ANCHOR_MAP,
@@ -62,10 +62,9 @@ class TableLayoutInput(DocumentInput):
     col_widths: list[Annotated[float, Field(gt=0)]] | None = None
 
 
-class AddTableInput(TableLayoutInput):
+class AddTableInput(TableLayoutInput, SlideTargetInput):
     """Create a table with dimensions in points."""
 
-    slide_index: int = Field(ge=1)
     rows: int = Field(ge=1)
     cols: int = Field(ge=1)
     left: float = 50.0
@@ -235,11 +234,9 @@ class SetTableBordersInput(TableInput):
         return self
 
 
-def _get_table_shape(
-    params: TableInput, *, navigate: bool = True
-) -> NativeObject:
+def _get_table_shape(params: TableInput) -> NativeObject:
     """Resolve the selected document, slide and required table shape."""
-    shape = get_shape(params, navigate=navigate)
+    shape = get_shape(params)
     if not shape.HasTable:
         raise ValueError(f"Shape '{shape.Name}' is not a table")
     return shape
@@ -307,9 +304,8 @@ def add_table(params: AddTableInput) -> JsonObject:
     Creates a table with the specified number of rows and columns. All
     positions and sizes are in points (72 points = 1 inch).
     """
-    goto_slide(params.slide_index)
     pres = get_session("wpp").get_document(params.document)
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     shape = slide.Shapes.AddTable(
         NumRows=params.rows,
         NumColumns=params.cols,
@@ -352,7 +348,7 @@ def get_table_data(params: GetTableDataInput) -> JsonObject:
     Returns a 2D array of cell text, plus row and column counts. Identify
     the table by shape name or 1-based shape index.
     """
-    shape = _get_table_shape(params, navigate=False)
+    shape = _get_table_shape(params)
     table = shape.Table
     rows_count = table.Rows.Count
     cols_count = table.Columns.Count

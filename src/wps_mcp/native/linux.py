@@ -23,7 +23,6 @@ from wps_mcp.native.discovery import (
 )
 from wps_mcp.native.rpc import check_hresult, wrap
 from wps_mcp.native.session import LocalSession
-from wps_mcp.native.state import ensure_plain_result
 
 logger = logging.getLogger(__name__)
 P = ParamSpec("P")
@@ -179,7 +178,7 @@ class RpcSession(LocalSession):
     ) -> T:
         """Run one complete operation without retries or thread migration."""
         self._assert_thread()
-        return ensure_plain_result(function(*args, **kwargs))
+        return self._run_native(function, *args, **kwargs)
 
     def close(self, timeout: float = 2.0) -> bool:
         """Quit empty managed instances and preserve open user documents."""

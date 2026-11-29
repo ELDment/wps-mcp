@@ -122,7 +122,7 @@ def resolve_shape(
 
 
 def require_top_level(
-    slide: NativeObject, names: Sequence[str], slide_index: int, tool_name: str
+    slide: NativeObject, names: Sequence[str], tool_name: str
 ) -> None:
     """Reject nested shapes before native top-level operations."""
     top_level = {
@@ -135,7 +135,7 @@ def require_top_level(
             _, path = resolve_with_path(slide, name)
         except ShapeNotFoundError as error:
             raise ValueError(
-                f"Shape '{name}' not found on slide {slide_index}"
+                f"Shape '{name}' not found on slide {slide.SlideIndex}"
             ) from error
         raise ValueError(
             f"Shape '{name}' is inside group path '{path}'. "

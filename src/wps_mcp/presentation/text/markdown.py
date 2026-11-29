@@ -296,17 +296,20 @@ def _group_into_columns(
     return columns
 
 
-def slide_to_markdown(slide: NativeObject, slide_index: int) -> str:
+def slide_to_markdown(slide: NativeObject) -> str:
     """Convert a single slide to pseudo-Markdown."""
+    shape_infos = _collect_text_shapes(slide)
+    content = _slide_text(shape_infos) if shape_infos else ["(no text)"]
     hidden = ""
     with optional_members():
         if slide.SlideShowTransition.Hidden:
             hidden = " (hidden)"
-    parts = [f"== Slide {slide_index}{hidden} =="]
-    shape_infos = _collect_text_shapes(slide)
-    if not shape_infos:
-        parts.append("(no text)")
-        return "\n".join(parts)
+    header = f"== Slide {slide.SlideIndex}{hidden} =="
+    return "\n".join([header, f"<!-- slide_id: {slide.SlideID} -->", *content])
+
+
+def _slide_text(shape_infos: list[ShapeInfo]) -> list[str]:
+    parts = []
     rows = _group_into_rows(shape_infos)
     has_multi_shape_rows = any(len(row) > 1 for row in rows)
     if not has_multi_shape_rows:
@@ -340,4 +343,4 @@ def slide_to_markdown(slide: NativeObject, slide_index: int) -> str:
             else:
                 pending_column_shapes.extend(row)
         flush_columns()
-    return "\n".join(parts)
+    return parts

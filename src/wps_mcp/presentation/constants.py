@@ -5,6 +5,9 @@ server. All constants are defined as module-level integers grouped by
 enumeration type.
 """
 
+from wps_mcp.native.capabilities import COM_VIEW_TYPE_MAP as COM_VIEW_TYPE_MAP
+from wps_mcp.native.capabilities import VIEW_TYPE_MAP as VIEW_TYPE_MAP
+
 MSO_TRUE = -1
 MSO_FALSE = 0
 MSO_TRI_STATE_MIXED = -2
@@ -313,17 +316,6 @@ GRADIENT_STYLE_MAP = {
     "from_center": 7,
 }
 SHAPE_FORMAT_MAP = {"gif": 0, "jpg": 1, "png": 2, "bmp": 3, "wmf": 4, "emf": 5}
-VIEW_TYPE_MAP = {
-    "normal": 1,
-    "slide_master": 2,
-    "notes_page": 3,
-    "handout_master": 4,
-    "notes_master": 5,
-    "outline": 6,
-    "slide_sorter": 7,
-    "title_master": 8,
-    "reading": 10,
-}
 VIEW_TYPE_NAMES = {v: k for k, v in VIEW_TYPE_MAP.items()}
 PP_BORDER_TOP = 1
 PP_BORDER_LEFT = 2

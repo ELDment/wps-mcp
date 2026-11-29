@@ -26,7 +26,7 @@ from wps_mcp.native.windows import ComSession
 @pytest.mark.parametrize(
     ("platform", "backend", "blocked"),
     [
-        ("win32", "com", set()),
+        ("win32", "com", {"delete_first_section"}),
         ("linux", "rpc", {"chart_workbook"}),
         (
             "darwin",

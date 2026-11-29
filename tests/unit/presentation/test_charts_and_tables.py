@@ -29,10 +29,8 @@ def chart_environment(
     shape = Mock(Name="Chart 1", HasChart=True, Chart=chart)
     session = Mock()
     monkeypatch.setattr(charts, "get_session", lambda component: session)
-    monkeypatch.setattr(charts, "goto_slide", Mock())
     session.get_document.return_value.Slides.Count = 1
     monkeypatch.setattr(access, "get_session", lambda component: session)
-    monkeypatch.setattr(access, "goto_slide", Mock())
     monkeypatch.setattr(
         access, "resolve_shape", lambda slide, identifier: shape
     )
@@ -47,10 +45,8 @@ def table_environment(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
     shape = Mock(Name="Table 1", HasTable=True, Table=table)
     session = Mock()
     monkeypatch.setattr(tables, "get_session", lambda component: session)
-    monkeypatch.setattr(tables, "goto_slide", Mock())
     session.get_document.return_value.Slides.Count = 1
     monkeypatch.setattr(access, "get_session", lambda component: session)
-    monkeypatch.setattr(access, "goto_slide", Mock())
     monkeypatch.setattr(
         access, "resolve_shape", lambda slide, identifier: shape
     )
@@ -213,15 +209,13 @@ def test_chart_stale_plotted_data_does_not_report_success(
         charts.set_chart_data(params)
 
 
-def test_rpc_chart_write_is_rejected_before_navigation_or_activation(
+def test_rpc_chart_write_is_rejected_before_activation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     native = SimpleNamespace(ChartData=Mock())
     chart = RpcObject(native, SimpleNamespace())
     resolve = Mock(return_value=SimpleNamespace(Chart=chart))
-    navigate = Mock()
     monkeypatch.setattr(charts, "_get_chart_shape", resolve)
-    monkeypatch.setattr(charts, "goto_slide", navigate)
     params = charts.SetChartDataInput(
         slide_index=1,
         shape_name_or_index="Chart 1",
@@ -230,8 +224,7 @@ def test_rpc_chart_write_is_rejected_before_navigation_or_activation(
     )
     with pytest.raises(NotImplementedError, match="data was not changed"):
         charts.set_chart_data(params)
-    resolve.assert_called_once_with(params, navigate=False)
-    navigate.assert_not_called()
+    resolve.assert_called_once_with(params)
     native.ChartData.Activate.assert_not_called()
 
 
@@ -292,7 +285,6 @@ def test_rpc_chart_add_verifies_series_without_owning_the_data_editor(
     reader = Mock(return_value=(["A"], [{"name": "Sales", "values": [7.0]}]))
     workbook = Mock(side_effect=AssertionError("Workbook must not be queried"))
     monkeypatch.setattr(charts, "get_session", lambda component: session)
-    monkeypatch.setattr(charts, "goto_slide", Mock())
     monkeypatch.setattr(charts, "_read_external_chart", reader)
     monkeypatch.setattr(charts, "chart_workbook", workbook)
     result = charts.add_chart(charts.AddChartInput(slide_index=1))

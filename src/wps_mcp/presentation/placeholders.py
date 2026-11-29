@@ -17,7 +17,7 @@ from wps_mcp.presentation.constants import (
     PP_PLACEHOLDER_SUBTITLE,
     PP_PLACEHOLDER_TITLE,
 )
-from wps_mcp.presentation.navigation import goto_slide
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 logger = logging.getLogger(__name__)
@@ -44,10 +44,8 @@ CONTAINED_TYPE_NAMES = {
 }
 
 
-class ListPlaceholdersInput(DocumentInput):
+class ListPlaceholdersInput(SlideTargetInput):
     """Select one slide's placeholder collection."""
-
-    slide_index: int = Field(ge=1)
 
 
 class GetPlaceholderInput(ListPlaceholdersInput):
@@ -144,9 +142,7 @@ def list_placeholders(params: ListPlaceholdersInput) -> JsonObject:
     placeholder on the specified slide.
     """
     pres = get_session("wpp").get_document(params.document)
-    if params.slide_index > pres.Slides.Count:
-        raise ValueError(f"Slide index out of range (1-{pres.Slides.Count})")
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres, check_bounds=True)
     phs = slide.Shapes.Placeholders
     placeholders = []
     for i in range(1, phs.Count + 1):
@@ -178,7 +174,7 @@ def list_placeholders(params: ListPlaceholdersInput) -> JsonObject:
         placeholders.append(info)
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "placeholder_count": phs.Count,
         "placeholders": placeholders,
     }
@@ -202,9 +198,7 @@ def get_placeholder(params: GetPlaceholderInput) -> JsonObject:
     formatting, and position info.
     """
     pres = get_session("wpp").get_document(params.document)
-    if params.slide_index > pres.Slides.Count:
-        raise ValueError(f"Slide index out of range (1-{pres.Slides.Count})")
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres, check_bounds=True)
     resolved_index, ph = resolve_placeholder(
         slide, params.placeholder_index, params.placeholder_type
     )
@@ -259,9 +253,7 @@ def set_placeholder_text(params: SetPlaceholderTextInput) -> JsonObject:
     """
     text = params.text
     pres = get_session("wpp").get_document(params.document)
-    if params.slide_index > pres.Slides.Count:
-        raise ValueError(f"Slide index out of range (1-{pres.Slides.Count})")
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres, check_bounds=True)
     resolved_index, ph = resolve_placeholder(
         slide, params.placeholder_index, params.placeholder_type
     )
@@ -270,12 +262,11 @@ def set_placeholder_text(params: SetPlaceholderTextInput) -> JsonObject:
             f"Placeholder '{ph.Name}' does not have a text frame "
             f"(type={ph.PlaceholderFormat.Type})"
         )
-    goto_slide(params.slide_index)
     text = normalize_text(text)
     ph.TextFrame.TextRange.Text = text
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "placeholder_name": ph.Name,
         "placeholder_index": resolved_index,
         "placeholder_type": ph.PlaceholderFormat.Type,

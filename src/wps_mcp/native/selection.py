@@ -1,10 +1,17 @@
 """Resolve explicit document identities without foreground heuristics."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from os import path
+from typing import TYPE_CHECKING
 
 from wps_mcp.errors import DocumentNotFoundError
 from wps_mcp.models import NativeObject
+from wps_mcp.native.context import CALL_DOCUMENT
+
+if TYPE_CHECKING:
+    from wps_mcp.native.session import LocalSession
 
 
 def document_key(value: str | object) -> str:
@@ -58,3 +65,45 @@ def select_document(
             f"Ambiguous document name: {wanted}; specify its full path"
         )
     raise DocumentNotFoundError(f"Requested document is not open: {wanted}")
+
+
+def select_presentation(
+    documents: Sequence[NativeObject],
+    selector: str | int,
+    document: str | None,
+) -> NativeObject:
+    """Resolve both selectors against one collection and reject conflicts."""
+    candidate = select_document(documents, selector)
+    if document is not None:
+        requested = select_document(documents, document)
+        if document_key(candidate.FullName) != document_key(
+            requested.FullName
+        ):
+            raise ValueError(
+                "document conflicts with presentation_index/presentation_name"
+            )
+    return candidate
+
+
+def resolve_presentation(
+    session: LocalSession,
+    presentation_index: int | None = None,
+    presentation_name: str | None = None,
+    *,
+    document: str | None = None,
+) -> NativeObject:
+    """Bind a WPP selector to one open presentation."""
+    selector = presentation_name or presentation_index
+    if selector is None:
+        return session.get_document(document)
+    documents = session.get_documents()
+    if presentation_index is not None and not 1 <= presentation_index <= len(
+        documents
+    ):
+        raise ValueError(
+            f"Presentation index {presentation_index} out of range "
+            f"(1-{len(documents)})"
+        )
+    return select_presentation(
+        documents, selector, document or CALL_DOCUMENT.get()
+    )

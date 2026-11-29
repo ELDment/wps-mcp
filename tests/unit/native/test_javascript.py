@@ -25,7 +25,12 @@ from wps_mcp.native.javascript import (
     encode,
 )
 from wps_mcp.native.macos import MacDriver, MacExecutor, MacSession
-from wps_mcp.native.objects import optional_property, read_collection
+from wps_mcp.native.objects import (
+    optional_property,
+    read_collection,
+    slides_by_ids,
+)
+from wps_mcp.presentation import documents, slides
 
 
 @pytest.fixture
@@ -50,17 +55,44 @@ def native_engine() -> Iterator[
     program = """
 const lines=require('readline').createInterface({input:process.stdin});
 const documents=[], stats={adds:0,opens:0,saves:0,writes:0,
-    mutations:0,calls:[]};
-let expire=false;
+    mutations:0,calls:[],slideWrites:[],slideVisits:[]};
+let expire=false, clipboard;
 function createDocument() {
+    let nextId=20;
+    const slides=[];
+    function newSlide(id,name) {
+        return {SlideID:id,Name:name,Layout:12,CustomLayout:{Name:'blank'},
+            Design:{Name:'test'},
+            get SlideIndex(){return slides.indexOf(this)+1;},
+            Duplicate(){return insert('Duplicate',this.SlideIndex+1);},
+            Copy(){clipboard=this.Name;}, MoveTo(i){
+                slides.splice(this.SlideIndex-1,1);slides.splice(i-1,0,this);
+            }};
+    }
+    function insert(method,index,name=method) {
+        const slide=newSlide(++nextId,name);
+        slides.splice(index-1,0,slide);stats.slideWrites.push(method);expire=true;
+        return ['Duplicate','Paste'].includes(method)
+            ?{Count:1,Item(i){return i===1?slide:null;}}:slide;
+    }
+    slides.push(newSlide(10,'A'),newSlide(20,'B'));
     const doc=Object.assign(function(){}, {
         FullName:'Untitled'+(documents.length+1), Saved:false,
         Close(){},
+        Slides:{get Count(){return slides.length;},
+            Item(i){stats.slideVisits.push(i);return slides[i-1];},
+            FindBySlideID(){return null;},
+            Add(i){return insert('Add',i);},
+            AddSlide(i){return insert('AddSlide',i);},
+            Paste(i=slides.length+1){return insert('Paste',i,clipboard);}},
+        InsertFirst(){slides.unshift({SlideID:30,Name:'X'});expire=true;},
+        RemoveLast(){slides.pop();expire=true;},
         Range(start,end){return {Start:start,End:end,Text:'range'};},
         SaveAs(name){stats.saves++;doc.FullName=name;expire=true;},
         MakeObject(){stats.mutations++;expire=true;return {Name:'ephemeral'};}
     });
     doc.SaveAs2=doc.SaveAs;
+    Object.defineProperty(doc,'Name',{get(){return doc.FullName;}});
     Object.defineProperty(doc,'Title',{get(){return 'title';},
         set(value){stats.writes++;}});
     documents.push(doc);expire=true;return doc;
@@ -188,6 +220,93 @@ def test_recovery_does_not_replay_unknown_mutating_reference(
     stats = exchange({"stats": True})
     assert stats["adds"] == 1
     assert stats["mutations"] == 1
+
+
+def test_slide_reference_recovery_preserves_id_after_insertion(
+    native_engine: Any,
+) -> None:
+    bridge, _ = native_engine
+    bridge.component = "wpp"
+    document = bridge.request("begin").Presentations.Add()
+    slides = document.Slides
+    refs = (slides(2), slides[2], slides.Item(2), slides.FindBySlideID(20))
+    document.InsertFirst()
+    for ref in refs:
+        ref.Name = "marked"
+    assert [slides(i).Name for i in range(1, 4)] == ["X", "A", "marked"]
+    document.RemoveLast()
+    for ref in refs:
+        with pytest.raises(JsError):
+            ref.Name = "wrong"
+    assert [slides(i).Name for i in range(1, 3)] == ["X", "A"]
+
+
+@pytest.mark.parametrize("method", ["Add", "AddSlide", "Duplicate", "Paste"])
+def test_batch_slide_results_survive_context_loss_without_replaying(
+    native_engine: Any, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    bridge, exchange = native_engine
+    bridge.component = "wpp"
+    app = bridge.request("begin")
+    source = app.Presentations.Add()
+    target = app.Presentations.Add()
+    decks = {doc.FullName: doc for doc in (source, target)}
+    session = SimpleNamespace(
+        get_application=lambda: app,
+        get_document=decks.__getitem__,
+        get_documents=lambda: list(decks.values()),
+        target_name=None,
+    )
+    for module in (slides, documents):
+        monkeypatch.setattr(module, "get_session", lambda kind: session)
+    if method == "Paste":
+        # The same IDs exist at different positions in source and target.
+        source.Slides(1).Name = "source A"
+        source.Slides(2).Name = "source B"
+        for _ in range(2):
+            source.Slides.Add(1, 12)
+    writes_before = len(exchange({"stats": True})["slideWrites"])
+    if method in {"Add", "AddSlide"}:
+        result = slides.add_slide(
+            slides.AddSlideInput(
+                document=target.FullName,
+                count=2,
+                like_slide_index=1 if method == "AddSlide" else None,
+            )
+        )
+        assert result["slides"] == [
+            {"slide_index": 3, "slide_id": 21},
+            {"slide_index": 4, "slide_id": 22},
+        ]
+    elif method == "Duplicate":
+        result = slides.duplicate_slide(
+            slides.DuplicateSlideInput(
+                document=target.FullName, slide_id=20, count=2
+            )
+        )
+        assert result["new_slide_ids"] == [21, 22]
+        assert result["new_slide_indices"] == [3, 4]
+    else:
+        result = slides.copy_slide(
+            slides.CopySlideInput(
+                source_presentation_name=source.FullName,
+                document=target.FullName,
+                slide_ids=[20, 10],
+            )
+        )
+        assert result["new_slide_ids"] == [21, 22]
+        assert result["new_slide_indices"] == [3, 4]
+        assert source.Slides.Count == 4
+        assert [page.Name for page in target.Slides] == [
+            "A",
+            "B",
+            "source B",
+            "source A",
+        ]
+    assert target.Slides.Count == 4
+    assert [s.SlideID for s in target.Slides] == [10, 20, 21, 22]
+    stats = exchange({"stats": True})
+    assert stats["slideWrites"][writes_before:] == [method, method]
 
 
 def test_generic_objects_and_methods_never_probe_document_members(
@@ -620,40 +739,28 @@ def test_collection_default_call_and_returned_reference_remain_callable(
     assert calls[2] == {"id": 9, "name": "Name"}
 
 
-def test_slide_id_lookup_scans_collection_and_preserves_references() -> None:
-    node = which("node")
-    if node is None:
-        pytest.skip("Node.js is needed to execute the isolated bridge script")
-    script = """
-const bridge=new Function('app','args',require('fs').readFileSync(0,'utf8'));
-const slides=[{SlideID:10,Name:'first'},{SlideID:20,Name:'second'},
-    {SlideID:30,Name:'third'}], visits=[];
-const app={Slides:{Count:slides.length,
-    Item(index){visits.push(index);return slides[index-1];},
-    FindBySlideID(){return null;}}};
-const run=(command,data={})=>bridge(app,['scope',command,data]);
-const root=run('begin');
-const collection=run('get',{id:root.id,name:'Slides'});
-const method=run('get',{id:collection.id,name:'FindBySlideID'});
-const names=[20,10,30,999].map(id=>{
-    const slide=run('call',{id:method.id,name:'FindBySlideID',args:[id]});
-    return slide===null?null:run('get',{id:slide.id,name:'Name'}).value;
-});
-run('end');
-process.stdout.write(JSON.stringify({names,visits}));
-"""
-    result = subprocess.run(
-        [node, "-e", script],
-        input=BRIDGE,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
-    assert json.loads(result.stdout) == {
-        "names": ["second", "first", "third", None],
-        "visits": [1, 2, 1, 1, 2, 3, 1, 2, 3],
-    }
+def test_batch_slide_lookup_scans_once_and_preserves_references(
+    native_engine: Any,
+) -> None:
+    bridge, exchange = native_engine
+    bridge.component = "wpp"
+    document = bridge.request("begin").Presentations.Add()
+    second, first, repeated = slides_by_ids(document, [20, 10, 20])
+    assert repeated is second
+    assert [second.Name, first.Name] == ["B", "A"]
+    stats = exchange({"stats": True})
+    assert stats["slideVisits"] == [1, 2]
+    assert stats["calls"].count("findSlides") == 1
+
+    document.InsertFirst()
+    assert [first.SlideIndex, second.SlideIndex] == [2, 3]
+    document.RemoveLast()
+    with pytest.raises(JsError, match="Missing slide: 20"):
+        _ = second.Name
+    before = len(exchange({"stats": True})["slideVisits"])
+    with pytest.raises(ValueError, match="Slide ID 20 no longer exists"):
+        slides_by_ids(document, [999, 10, 20])
+    assert exchange({"stats": True})["slideVisits"][before:] == [1, 2]
 
 
 def test_missing_members_and_native_failures_remain_distinct(

@@ -4,9 +4,11 @@ from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
+from wps_mcp.errors import WpsError
 from wps_mcp.models import DocumentInput, JsonObject, NativeObject
 from wps_mcp.native.objects import capabilities_for
 from wps_mcp.native.runtime import get_session
+from wps_mcp.native.slide_order import verify_slide_positions
 from wps_mcp.native.state import temporary_attributes
 from wps_mcp.presentation.constants import (
     MSO_FALSE,
@@ -18,6 +20,8 @@ from wps_mcp.presentation.constants import (
     PP_SHOW_TYPE_WINDOW,
     SLIDESHOW_STATE_NAMES,
 )
+from wps_mcp.presentation.navigation import goto_view_slide
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 SHOW_TYPE_MAP = {
@@ -47,10 +51,8 @@ class SlideShowStartInput(DocumentInput):
         return self
 
 
-class SlideShowGotoInput(DocumentInput):
-    """An absolute slide index in the selected presentation."""
-
-    slide_index: int = Field(ge=1)
+class SlideShowGotoInput(SlideTargetInput):
+    """Select the destination slide by one-based index or persistent ID."""
 
 
 def _show_presentation() -> NativeObject:
@@ -102,7 +104,19 @@ def slideshow_start(params: SlideShowStartInput) -> JsonObject:
     if params.loop is not None:
         changes["LoopUntilStopped"] = MSO_TRUE if params.loop else MSO_FALSE
     with temporary_attributes(presentation.SlideShowSettings, **changes):
+        verify_slide_positions(presentation)
         window = presentation.SlideShowSettings.Run()
+        try:
+            verify_slide_positions(presentation)
+        except Exception as error:
+            try:
+                window.View.Exit()
+            except Exception as cleanup_error:
+                raise WpsError(
+                    f"{error}. The slide show started and may still be "
+                    f"running. Stopping it failed: {cleanup_error}"
+                ) from cleanup_error
+            raise
     return {
         "success": True,
         "show_type": params.show_type,
@@ -174,11 +188,10 @@ def slideshow_previous(params: DocumentInput) -> JsonObject:
 )
 def slideshow_goto(params: SlideShowGotoInput) -> JsonObject:
     """Navigate to an absolute slide in the selected show."""
-    total = get_session("wpp").get_document().Slides.Count
-    if params.slide_index > total:
-        raise ValueError(f"slide_index must not exceed {total}")
-    view = _show_window().View
-    view.GotoSlide(params.slide_index)
+    window = _show_window()
+    slide = params.resolve_slide(window.Presentation)
+    view = window.View
+    goto_view_slide(view, slide, params.slide_id)
     return {
         "success": True,
         "current_slide": view.CurrentShowPosition,

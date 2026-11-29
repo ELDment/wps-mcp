@@ -4,9 +4,11 @@ from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
+from wps_mcp.errors import WpsError
 from wps_mcp.models import DocumentInput, JsonObject
-from wps_mcp.native.objects import capabilities_for
+from wps_mcp.native.objects import capabilities_for, move_slide_to
 from wps_mcp.native.runtime import get_session
+from wps_mcp.native.slide_order import slide_at
 from wps_mcp.protocol.definitions import tool
 
 
@@ -39,29 +41,31 @@ class ManageSectionInput(DocumentInput):
 def add_section(params: AddSectionInput) -> JsonObject:
     """Add a section, warning when an existing section becomes empty."""
     presentation = get_session("wpp").get_document(params.document)
-    if params.slide_index > presentation.Slides.Count:
-        raise ValueError(
-            f"Slide index {params.slide_index} out "
-            f"of range (1-{presentation.Slides.Count})"
-        )
+    slide = slide_at(presentation, params.slide_index, check_bounds=True)
+    slide_id = slide.SlideID
     sections = presentation.SectionProperties
     prior = None
     for index in range(1, sections.Count + 1):
-        if sections.FirstSlide(index) == params.slide_index:
+        if sections.FirstSlide(index) == slide.SlideIndex:
             prior = str(sections.Name(index))
             break
-    index = sections.AddBeforeSlide(params.slide_index, params.name)
+    index = sections.AddBeforeSlide(slide.SlideIndex, params.name)
+    first = sections.FirstSlide(index)
+    if first < 1 or presentation.Slides(first).SlideID != slide_id:
+        raise WpsError(
+            "Section was added at an unexpected slide; inspect the sections"
+        )
     result: JsonObject = {
         "success": True,
         "section_index": index,
         "name": params.name,
-        "slide_index": params.slide_index,
+        "slide_index": first,
         "slides_count": sections.SlidesCount(index),
         "sections_count": sections.Count,
     }
     if prior is not None:
         result["warnings"] = [
-            f"Section {prior!r} also started at slide {params.slide_index} "
+            f"Section {prior!r} also started at slide {first} "
             "and is now empty. Use wps_ppt_sections/manage "
             "to remove or move it."
         ]
@@ -139,15 +143,14 @@ def manage_section(params: ManageSectionInput) -> JsonObject:
             and sections.Count > 1
         ):
             slides = presentation.Slides
-            identities = [
-                slides(index).SlideID for index in range(1, slides.Count + 1)
-            ]
+            pages = [slides(index) for index in range(1, slides.Count + 1)]
             sections.Move(1, 2)
             try:
                 sections.Delete(2, False)
             finally:
-                for index, identity in enumerate(identities, 1):
-                    slides.FindBySlideID(identity).MoveTo(index)
+                for index, page in enumerate(pages, 1):
+                    if page.SlideIndex != index:
+                        move_slide_to(page, index)
         else:
             sections.Delete(params.section_index, False)
     return result

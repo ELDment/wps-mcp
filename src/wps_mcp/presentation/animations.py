@@ -11,7 +11,7 @@ from typing import Self
 from pydantic import Field, model_validator
 
 from wps_mcp.common.colors import RgbColor, hex_to_int
-from wps_mcp.models import DocumentInput, JsonObject, NativeObject
+from wps_mcp.models import JsonObject, NativeObject
 from wps_mcp.native.objects import is_optional_member_error, optional_property
 from wps_mcp.native.runtime import get_session
 from wps_mcp.presentation.constants import (
@@ -28,16 +28,15 @@ from wps_mcp.presentation.constants import (
     TEXT_UNIT_EFFECT_MAP,
     TEXT_UNIT_EFFECT_NAMES,
 )
-from wps_mcp.presentation.navigation import goto_slide
 from wps_mcp.presentation.shapes.lookup import resolve_shape as _get_shape
 from wps_mcp.presentation.shapes.models import ShapeReference
+from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
 
-class CopyAnimationInput(DocumentInput):
+class CopyAnimationInput(SlideTargetInput):
     """Input for copying animation from one shape to another."""
 
-    slide_index: int = Field(..., ge=1, description="1-based slide index")
     source_shape: str | int = Field(
         ...,
         description=(
@@ -62,9 +61,8 @@ class CopyAnimationInput(DocumentInput):
 )
 def copy_animation(params: CopyAnimationInput) -> JsonObject:
     """Copy effects between shapes on the same slide."""
-    goto_slide(params.slide_index)
     pres = get_session("wpp").get_document()
-    slide = pres.Slides(params.slide_index)
+    slide = params.resolve_slide(pres)
     source_shape = _get_shape(slide, params.source_shape)
     tgt = _get_shape(slide, params.target_shape)
     source_shape.PickupAnimation()
@@ -154,10 +152,9 @@ TRANSITION_EFFECT_MAP: dict[str, int] = {
 }
 
 
-class SetSlideTransitionInput(DocumentInput):
+class SetSlideTransitionInput(SlideTargetInput):
     """Transition effect and timing for a single slide."""
 
-    slide_index: int = Field(ge=1)
     effect: int | str = "fade"
     duration: float | None = Field(default=None, ge=0)
     advance_on_click: bool | None = None
@@ -175,10 +172,9 @@ class SetSlideTransitionInput(DocumentInput):
         return self
 
 
-class AnimationOptions(DocumentInput):
+class AnimationOptions(SlideTargetInput):
     """Shared animation settings; timing uses seconds."""
 
-    slide_index: int = Field(ge=1)
     duration: float | None = Field(default=None, ge=0)
     delay: float | None = Field(default=None, ge=0)
     direction: str | int | None = None
@@ -258,24 +254,20 @@ class AddAnimationInput(AnimationOptions):
         return self
 
 
-class ListAnimationsInput(DocumentInput):
+class ListAnimationsInput(SlideTargetInput):
     """Read every animation on the selected slide."""
 
-    slide_index: int = Field(ge=1)
 
-
-class RemoveAnimationInput(DocumentInput):
+class RemoveAnimationInput(SlideTargetInput):
     """An effect index in the main or specified interactive sequence."""
 
-    slide_index: int = Field(ge=1)
     animation_index: int = Field(ge=1)
     sequence_index: int | None = Field(default=None, ge=1)
 
 
-class ClearAnimationsInput(DocumentInput):
+class ClearAnimationsInput(SlideTargetInput):
     """Remove all effects from the selected slide."""
 
-    slide_index: int = Field(ge=1)
     clear_transitions: bool = False
 
 
@@ -293,12 +285,15 @@ class UpdateAnimationInput(AnimationOptions):
     def validate_changes(self) -> Self:
         """Require at least one explicitly supplied animation change."""
         _validate_effect_options(self.effect, self.trigger, self.exit)
-        changes = self.model_fields_set - {
-            "document",
-            "slide_index",
-            "animation_index",
-            "sequence_index",
-        }
+        changes = (
+            self.model_fields_set
+            - SlideTargetInput.model_fields.keys()
+            - {
+                "operation",
+                "animation_index",
+                "sequence_index",
+            }
+        )
         if not any(getattr(self, field) is not None for field in changes):
             raise ValueError(
                 "Provide at least one animation setting to change"
@@ -489,7 +484,7 @@ def _animation_info(effect: NativeObject) -> JsonObject:
 )
 def set_slide_transition(params: SetSlideTransitionInput) -> JsonObject:
     """Set a transition and optional slide advance timing."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     transition = slide.SlideShowTransition
     effect = (
         TRANSITION_EFFECT_MAP[params.effect]
@@ -511,7 +506,7 @@ def set_slide_transition(params: SetSlideTransitionInput) -> JsonObject:
             setattr(transition, attribute, MSO_TRUE if value else MSO_FALSE)
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "effect": effect,
     }
 
@@ -524,7 +519,7 @@ def set_slide_transition(params: SetSlideTransitionInput) -> JsonObject:
 )
 def add_animation(params: AddAnimationInput) -> JsonObject:
     """Add an entrance, exit, emphasis or motion path effect."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     shape = _get_shape(slide, params.shape_name_or_index)
     effect_type = (
         ANIMATION_EFFECT_MAP[params.effect]
@@ -586,9 +581,8 @@ def add_animation(params: AddAnimationInput) -> JsonObject:
 )
 def list_animations(params: ListAnimationsInput) -> JsonObject:
     """List main and interactive effects with sequence indices."""
-    timeline = (
-        get_session("wpp").get_document().Slides(params.slide_index).TimeLine
-    )
+    slide = params.resolve_slide(get_session("wpp").get_document())
+    timeline = slide.TimeLine
     main = timeline.MainSequence
     animations = [
         _animation_info(main(index)) for index in range(1, main.Count + 1)
@@ -608,7 +602,7 @@ def list_animations(params: ListAnimationsInput) -> JsonObject:
             interactive.append(entry)
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "main_sequence_count": main.Count,
         "animations": animations,
         "interactive_sequences": interactive,
@@ -624,14 +618,14 @@ def list_animations(params: ListAnimationsInput) -> JsonObject:
 )
 def remove_animation(params: RemoveAnimationInput) -> JsonObject:
     """Delete an effect from a main or interactive sequence."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     sequence = _animation_sequence(slide, params.sequence_index)
     if params.animation_index > sequence.Count:
         raise ValueError(f"animation_index must not exceed {sequence.Count}")
     sequence(params.animation_index).Delete()
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "remaining_count": sequence.Count,
     }
 
@@ -648,7 +642,7 @@ def remove_animation(params: RemoveAnimationInput) -> JsonObject:
 )
 def clear_animations(params: ClearAnimationsInput) -> JsonObject:
     """Clear all animation sequences and optionally the transition."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     timeline = slide.TimeLine
     main = timeline.MainSequence
     count = main.Count
@@ -664,7 +658,7 @@ def clear_animations(params: ClearAnimationsInput) -> JsonObject:
         slide.SlideShowTransition.EntryEffect = 0
     return {
         "success": True,
-        "slide_index": params.slide_index,
+        "slide_index": slide.SlideIndex,
         "cleared_count": count,
         "interactive_cleared": interactive_count,
     }
@@ -678,7 +672,7 @@ def clear_animations(params: ClearAnimationsInput) -> JsonObject:
 )
 def update_animation(params: UpdateAnimationInput) -> JsonObject:
     """Update one selected effect without retrying failed mutations."""
-    slide = get_session("wpp").get_document().Slides(params.slide_index)
+    slide = params.resolve_slide(get_session("wpp").get_document())
     sequence = _animation_sequence(slide, params.sequence_index)
     if params.animation_index > sequence.Count:
         raise ValueError(f"animation_index must not exceed {sequence.Count}")

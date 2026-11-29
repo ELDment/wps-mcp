@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from wps_mcp.errors import NativeError, native_errors
+from wps_mcp.errors import NativeError, WpsError, native_errors
 from wps_mcp.models import NativeObject
 from wps_mcp.native.capabilities import (
     BackendCapabilities,
@@ -108,6 +108,57 @@ def read_collection(
         item = collection.Item(index)
         result.append({name: getattr(item, name) for name in fields})
     return result
+
+
+def slides_by_ids(
+    presentation: NativeObject, slide_ids: list[int]
+) -> list[NativeObject]:
+    """Resolve each distinct ID once and return slides in caller order."""
+    slides = presentation.Slides
+    unique_ids = list(dict.fromkeys(slide_ids))
+    if isinstance(slides, JsObject):
+        matches = slides._bridge.request(
+            "findSlides", id=slides._id, ids=unique_ids
+        )
+        found = dict(zip(unique_ids, matches, strict=True))
+    else:
+        found = {sid: slides.FindBySlideID(sid) for sid in unique_ids}
+    missing = {sid for sid, slide in found.items() if slide is None}
+    if missing and capabilities_for(slides).backend == "com":
+        for index in range(1, slides.Count + 1):
+            slide = slides(index)
+            sid = slide.SlideID
+            if sid in missing:
+                found[sid] = slide
+                missing.remove(sid)
+                if not missing:
+                    break
+    if missing:
+        raise ValueError(f"Slide ID {min(missing)} no longer exists")
+    return [found[sid] for sid in slide_ids]
+
+
+def slide_by_id(presentation: NativeObject, slide_id: int) -> NativeObject:
+    """Resolve one slide by persistent ID."""
+    return slides_by_ids(presentation, [slide_id])[0]
+
+
+def move_slide_to(
+    slide: NativeObject, position: int, *, verify_position: bool = True
+) -> None:
+    """Move a bound slide to its final one-based position."""
+    destination = position
+    if (
+        capabilities_for(slide).backend == "com"
+        and slide.SlideIndex < position
+    ):
+        # WPP COM inserts before the slide at the original position.
+        destination += 1
+    slide.MoveTo(destination)
+    if verify_position and slide.SlideIndex != position:
+        raise WpsError(
+            "Slide did not reach its destination; inspect slide order"
+        )
 
 
 def read_reference_targets(document: NativeObject, kind: int) -> list[str]:
