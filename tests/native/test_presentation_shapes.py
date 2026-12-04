@@ -5,8 +5,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from typing import Any
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -194,6 +192,7 @@ async def connectors(deck: Deck, directory: Path) -> None:
 
 
 async def freeform(deck: Deck, directory: Path) -> None:
+    del directory
     result = await deck.call(
         "freeform",
         "build",
@@ -212,32 +211,31 @@ async def freeform(deck: Deck, directory: Path) -> None:
     name = str(result["shape_name"])
     if sys.platform == "darwin":
         assert name == "native-freeform"
+        nodes_before = await deck.call(
+            "freeform",
+            "nodes",
+            document=deck.identity,
+            slide_index=1,
+            shape_name=name,
+        )
+        expected_points = [
+            (40, 40),
+            (220, 40),
+            (220, 180),
+            (40, 180),
+            (40, 40),
+        ]
+        assert nodes_before["node_count"] == len(expected_points)
+        for node, point in zip(
+            nodes_before["nodes"], expected_points, strict=True
+        ):
+            assert (node["x"], node["y"]) == pytest.approx(point, abs=0.1)
 
-        async def saved_paths(filename: str) -> list[bytes]:
-            path = directory / filename
-            await deck.document(
-                "save", document=deck.identity, file_path=str(path)
-            )
-            with ZipFile(path) as archive:
-                slide = ElementTree.fromstring(
-                    archive.read("ppt/slides/slide1.xml")
-                )
-            return [
-                ElementTree.tostring(item)
-                for item in slide.findall(
-                    ".//{http://schemas.openxmlformats.org/"
-                    "drawingml/2006/main}pathLst"
-                )
-            ]
-
-        before = await saved_paths("freeform-before.pptx")
-        assert before and b"lnTo" in b"".join(before)
         shapes_before = await deck.call(
             "shapes", "list", document=deck.identity, slide_index=1
         )
         options: dict[str, Any]
         for operation, options in (
-            ("nodes", {}),
             ("move_node", {"node_index": 2, "x": 240.0, "y": 40.0}),
             ("insert_node", {"after_index": 2, "x1": 240.0, "y1": 100.0}),
             ("delete_node", {"node_index": 3}),
@@ -269,7 +267,14 @@ async def freeform(deck: Deck, directory: Path) -> None:
             )
             == shapes_before
         )
-        assert await saved_paths("freeform-after.pptx") == before
+        nodes_after = await deck.call(
+            "freeform",
+            "nodes",
+            document=deck.identity,
+            slide_index=1,
+            shape_name=name,
+        )
+        assert nodes_after == nodes_before
         return
     original = await deck.call(
         "freeform",

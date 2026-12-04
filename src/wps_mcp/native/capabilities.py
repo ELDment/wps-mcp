@@ -93,9 +93,9 @@ _CAPABILITIES: Mapping[Feature, Capability] = MappingProxyType(
             com=None,
             rpc=None,
             js=Limitation(
-                "Series names are null; "
-                "new charts may have empty cached labels.",
-                (("wps_ppt_charts", "add get_data set_type"),),
+                "macOS WPS reads series names from the current chart "
+                "snapshot. New charts may have empty cached category labels.",
+                (("wps_ppt_charts", "get_data"),),
                 ("Name",),
             ),
         ),
@@ -121,12 +121,12 @@ _CAPABILITIES: Mapping[Feature, Capability] = MappingProxyType(
             com=None,
             rpc=None,
             js=Limitation(
-                "macOS WPS cannot read or edit freeform nodes through its "
+                "macOS WPS cannot edit freeform nodes through its "
                 "JavaScript driver; the shape was not changed",
                 (
                     (
                         "wps_ppt_freeform",
-                        "nodes move_node insert_node delete_node "
+                        "move_node insert_node delete_node "
                         "set_editing set_segment",
                     ),
                 ),
@@ -140,18 +140,7 @@ _CAPABILITIES: Mapping[Feature, Capability] = MappingProxyType(
         "slideshow": Capability(
             com=None,
             rpc=None,
-            js=Limitation(
-                "macOS WPS slide show automation is unsafe "
-                "in the tested build: "
-                "exiting leaves invalid windows and can crash WPS. "
-                "Use WPS playback controls; no show action was sent.",
-                (
-                    (
-                        "wps_ppt_slideshow",
-                        "start stop next previous goto status",
-                    ),
-                ),
-            ),
+            js=None,
         ),
         "smartart_nodes": Capability(
             com=None,

@@ -47,6 +47,8 @@ async def charts(deck: Deck, directory: Path) -> None:
             item["name"] is None or isinstance(item["name"], str)
             for item in initial["series"]
         )
+        if sys.platform == "darwin":
+            assert all(item["name"] for item in initial["series"])
         assert all(
             len(item["values"]) == len(initial["categories"])
             and all(

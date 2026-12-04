@@ -38,18 +38,21 @@ def test_macos_chart_read_does_not_activate_embedded_editor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chart = Mock(spec=JsObject, ChartData=Mock())
-    monkeypatch.setattr(
-        charts, "_get_chart_shape", Mock(return_value=Mock(Chart=chart))
-    )
+    presentation, slide, shape = Mock(), Mock(), Mock(Chart=chart)
+    resolve = Mock(return_value=(presentation, slide, shape))
+    monkeypatch.setattr(charts, "_resolve_chart", resolve)
     monkeypatch.setattr(
         charts,
         "_read_chart_series",
         Mock(return_value=([""], [{"name": None, "values": [42]}])),
     )
+    read_names = Mock(return_value=["Revenue"])
+    monkeypatch.setattr(charts, "_read_series_names", read_names)
     result = charts.get_chart_data(
         charts.GetChartDataInput(slide_index=1, shape_name_or_index=1)
     )
-    assert result["series"] == [{"name": None, "values": [42]}]
+    assert result["series"] == [{"name": "Revenue", "values": [42]}]
+    read_names.assert_called_once_with(presentation, slide, shape)
     chart.ChartData.Activate.assert_not_called()
 
 
@@ -300,22 +303,69 @@ def test_non_macos_smartart_node_text_path_is_preserved(
 @pytest.mark.parametrize(
     "operation", ["start", "stop", "next", "previous", "goto", "get_status"]
 )
-def test_macos_slideshow_refuses_unsafe_native_lifecycle(
+def test_macos_slideshow_uses_only_guarded_menu_lifecycle(
     monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     presentation = Mock(spec=JsObject)
     session = Mock()
     session.get_document.return_value = presentation
     presentation.Slides = Mock(Count=1)
+    presentation.SlideShowSettings = Mock(ShowType=1, RangeType=1)
     monkeypatch.setattr(slideshow, "get_session", Mock(return_value=session))
-    params = (
-        slideshow.SlideShowStartInput()
-        if operation == "start"
-        else slideshow.SlideShowGotoInput(slide_index=1)
-        if operation == "goto"
-        else DocumentInput()
+    menu = Mock(return_value={"running": True, "state": 1, "current_slide": 1})
+    monkeypatch.setattr(slideshow, "menu_slideshow", menu)
+    monkeypatch.setattr(
+        slideshow.SlideShowGotoInput,
+        "resolve_slide",
+        Mock(return_value=Mock(SlideID=99)),
     )
-    with pytest.raises(NotImplementedError, match="slide show.*unsafe"):
-        getattr(slideshow, "slideshow_" + operation)(params)
-    assert presentation.mock_calls == []
+    params: DocumentInput
+    if operation == "start":
+        params = slideshow.SlideShowStartInput()
+    elif operation == "goto":
+        params = slideshow.SlideShowGotoInput(slide_index=1)
+    else:
+        params = DocumentInput()
+    getattr(slideshow, "slideshow_" + operation)(params)
+    assert menu.call_args.args[0] is presentation
+    assert menu.call_args.args[1] == operation.removeprefix("get_")
+    presentation.SlideShowSettings.Run.assert_not_called()
     session.get_application.assert_not_called()
+
+
+def test_macos_slideshow_applies_then_restores_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = SimpleNamespace(
+        ShowType=1,
+        RangeType=1,
+        StartingSlide=1,
+        EndingSlide=4,
+        LoopUntilStopped=0,
+    )
+    original_settings = vars(settings).copy()
+    presentation = Mock(
+        spec=JsObject, Slides=Mock(Count=4), SlideShowSettings=settings
+    )
+    monkeypatch.setattr(slideshow, "_show_presentation", lambda: presentation)
+
+    def start(target: JsObject, operation: str) -> JsonObject:
+        assert target is presentation
+        assert operation == "start"
+        assert vars(settings) == {
+            "ShowType": 2,
+            "RangeType": 2,
+            "StartingSlide": 2,
+            "EndingSlide": 3,
+            "LoopUntilStopped": -1,
+        }
+        return {"current_slide": 1}
+
+    monkeypatch.setattr(slideshow, "menu_slideshow", start)
+    result = slideshow.slideshow_start(
+        slideshow.SlideShowStartInput(
+            show_type="window", loop=True, start_slide=2, end_slide=3
+        )
+    )
+    assert result["current_slide"] == 1
+    assert vars(settings) == original_settings

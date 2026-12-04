@@ -16,7 +16,9 @@ from wps_mcp.presentation.constants import (
     SEGMENT_TYPE_MAP,
     SEGMENT_TYPE_NAMES,
 )
+from wps_mcp.presentation.freeform_paths import freeform_nodes
 from wps_mcp.presentation.shapes.lookup import resolve_shape
+from wps_mcp.presentation.snapshot import shape_snapshot
 from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
@@ -127,12 +129,12 @@ class SetSegmentTypeInput(ShapeNodeInput):
     segment_type: SegmentType
 
 
-def resolve_freeform(
+def _freeform_target(
     params: GetShapeNodesInput,
-    node_index: int | None = None,
-) -> NativeObject:
-    """Resolve a freeform and validate its node before editing."""
-    slide = params.resolve_slide(get_session("wpp").get_document())
+) -> tuple[NativeObject, NativeObject, NativeObject]:
+    """Resolve the selected shape and its owning slide and presentation."""
+    presentation = get_session("wpp").get_document()
+    slide = params.resolve_slide(presentation)
     reference = (
         params.shape_name
         if params.shape_name is not None
@@ -142,6 +144,15 @@ def resolve_freeform(
     shape = resolve_shape(slide, reference)
     if shape.Type != MSO_FREEFORM:
         raise ValueError(f"Shape '{shape.Name}' is not a freeform.")
+    return presentation, slide, shape
+
+
+def resolve_freeform(
+    params: GetShapeNodesInput,
+    node_index: int | None = None,
+) -> NativeObject:
+    """Resolve a freeform and validate its node before editing."""
+    _, _, shape = _freeform_target(params)
     capabilities_for(shape).require("freeform_nodes")
     if node_index is not None and node_index > shape.Nodes.Count:
         raise ValueError(
@@ -204,8 +215,21 @@ def build_freeform(params: BuildFreeformInput) -> JsonObject:
     operation="nodes",
 )
 def get_shape_nodes(params: GetShapeNodesInput) -> JsonObject:
-    """Read freeform positions, control points and closing nodes."""
-    shape = resolve_freeform(params)
+    """Read freeform positions, control points and closing nodes.
+
+    macOS returns points in slide coordinates and one-based path order.
+    Each vertex names its outgoing segment. The editing type is inaccessible
+    in the presentation copy.
+    """
+    presentation, slide, shape = _freeform_target(params)
+    if not capabilities_for(shape).allows("freeform_nodes"):
+        with shape_snapshot(presentation, slide, shape) as snapshot:
+            points = freeform_nodes(snapshot.element, snapshot.groups)
+        return {
+            "shape_name": shape.Name,
+            "node_count": len(points),
+            "nodes": points,
+        }
     nodes = shape.Nodes
     vertices = shape.Vertices
     result: list[JsonObject] = []

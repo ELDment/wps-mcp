@@ -39,7 +39,6 @@ from wps_mcp.native.windows import ComSession
                 "freeform_builder",
                 "freeform_nodes",
                 "delete_first_section",
-                "slideshow",
                 "smartart_nodes",
                 "theme_color_assignment",
                 "animation_direction",

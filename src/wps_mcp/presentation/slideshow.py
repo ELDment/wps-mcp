@@ -7,6 +7,7 @@ from pydantic import Field, model_validator
 from wps_mcp.errors import WpsError
 from wps_mcp.models import DocumentInput, JsonObject, NativeObject
 from wps_mcp.native.objects import capabilities_for
+from wps_mcp.native.playback import menu_slideshow
 from wps_mcp.native.runtime import get_session
 from wps_mcp.native.slide_order import verify_slide_positions
 from wps_mcp.native.state import temporary_attributes
@@ -56,16 +57,17 @@ class SlideShowGotoInput(SlideTargetInput):
 
 
 def _show_presentation() -> NativeObject:
-    """Require a reliable native show lifecycle before any playback action."""
+    """Resolve the presentation bound to the current tool invocation."""
     presentation = get_session("wpp").get_document()
     capabilities_for(presentation).require("slideshow")
     return presentation
 
 
-def _show_window(required: bool = True) -> NativeObject:
+def _show_window(
+    presentation: NativeObject, required: bool = True
+) -> NativeObject:
     """Find the slide show belonging to the target deck."""
     session = get_session("wpp")
-    presentation = _show_presentation()
     windows = session.get_application().SlideShowWindows
     for index in range(1, windows.Count + 1):
         window = windows(index)
@@ -76,6 +78,26 @@ def _show_window(required: bool = True) -> NativeObject:
             "No slide show is running for the selected presentation"
         )
     return None
+
+
+def _navigation_result(position: int | None, state: int) -> JsonObject:
+    """Report the playback position and state after navigation."""
+    return {
+        "success": True,
+        "current_slide": position,
+        "state": SLIDESHOW_STATE_NAMES.get(state, f"unknown({state})"),
+    }
+
+
+def _menu_navigation(
+    presentation: NativeObject, operation: str, slide_id: int | None = None
+) -> JsonObject:
+    """Report playback after WPS has processed a menu navigation command."""
+    status = menu_slideshow(presentation, operation, slide_id)
+    # Advancing beyond the last slide can close the show.
+    return _navigation_result(
+        status.get("current_slide"), status.get("state", 5)
+    )
 
 
 @tool(
@@ -103,14 +125,28 @@ def slideshow_start(params: SlideShowStartInput) -> JsonObject:
         )
     if params.loop is not None:
         changes["LoopUntilStopped"] = MSO_TRUE if params.loop else MSO_FALSE
+    use_menu = capabilities_for(presentation).backend == "js"
     with temporary_attributes(presentation.SlideShowSettings, **changes):
         verify_slide_positions(presentation)
-        window = presentation.SlideShowSettings.Run()
+        window = None
+        position = None
+        if use_menu:
+            status = menu_slideshow(presentation, "start")
+            position = status.get("current_slide")
+        else:
+            window = presentation.SlideShowSettings.Run()
         try:
             verify_slide_positions(presentation)
+            if window is not None:
+                position = window.View.CurrentShowPosition
+            if position is None:
+                raise WpsError("Could not confirm the current slide")
         except Exception as error:
             try:
-                window.View.Exit()
+                if use_menu:
+                    menu_slideshow(presentation, "stop")
+                elif window is not None:
+                    window.View.Exit()
             except Exception as cleanup_error:
                 raise WpsError(
                     f"{error}. The slide show started and may still be "
@@ -120,7 +156,7 @@ def slideshow_start(params: SlideShowStartInput) -> JsonObject:
     return {
         "success": True,
         "show_type": params.show_type,
-        "current_slide": window.View.CurrentShowPosition,
+        "current_slide": position,
         "total_slides": total,
         "start_slide": start,
         "end_slide": end,
@@ -135,7 +171,10 @@ def slideshow_start(params: SlideShowStartInput) -> JsonObject:
 )
 def slideshow_stop(params: DocumentInput) -> JsonObject:
     """Stop the selected presentation's slide show, if it is running."""
-    window = _show_window(required=False)
+    presentation = _show_presentation()
+    if capabilities_for(presentation).backend == "js":
+        return menu_slideshow(presentation, "stop")
+    window = _show_window(presentation, required=False)
     if window is None:
         return {"success": True, "message": "No slide show was running."}
     window.View.Exit()
@@ -150,15 +189,12 @@ def slideshow_stop(params: DocumentInput) -> JsonObject:
 )
 def slideshow_next(params: DocumentInput) -> JsonObject:
     """Advance to the next animation or slide in the selected show."""
-    view = _show_window().View
+    presentation = _show_presentation()
+    if capabilities_for(presentation).backend == "js":
+        return _menu_navigation(presentation, "next")
+    view = _show_window(presentation).View
     view.Next()
-    return {
-        "success": True,
-        "current_slide": view.CurrentShowPosition,
-        "state": SLIDESHOW_STATE_NAMES.get(
-            view.State, f"unknown({view.State})"
-        ),
-    }
+    return _navigation_result(view.CurrentShowPosition, view.State)
 
 
 @tool(
@@ -169,15 +205,12 @@ def slideshow_next(params: DocumentInput) -> JsonObject:
 )
 def slideshow_previous(params: DocumentInput) -> JsonObject:
     """Return to the previous slide in the selected show."""
-    view = _show_window().View
+    presentation = _show_presentation()
+    if capabilities_for(presentation).backend == "js":
+        return _menu_navigation(presentation, "previous")
+    view = _show_window(presentation).View
     view.Previous()
-    return {
-        "success": True,
-        "current_slide": view.CurrentShowPosition,
-        "state": SLIDESHOW_STATE_NAMES.get(
-            view.State, f"unknown({view.State})"
-        ),
-    }
+    return _navigation_result(view.CurrentShowPosition, view.State)
 
 
 @tool(
@@ -188,17 +221,15 @@ def slideshow_previous(params: DocumentInput) -> JsonObject:
 )
 def slideshow_goto(params: SlideShowGotoInput) -> JsonObject:
     """Navigate to an absolute slide in the selected show."""
-    window = _show_window()
-    slide = params.resolve_slide(window.Presentation)
+    presentation = _show_presentation()
+    if capabilities_for(presentation).backend == "js":
+        slide = params.resolve_slide(presentation)
+        return _menu_navigation(presentation, "goto", slide.SlideID)
+    window = _show_window(presentation)
+    slide = params.resolve_slide(presentation)
     view = window.View
     goto_view_slide(view, slide, params.slide_id)
-    return {
-        "success": True,
-        "current_slide": view.CurrentShowPosition,
-        "state": SLIDESHOW_STATE_NAMES.get(
-            view.State, f"unknown({view.State})"
-        ),
-    }
+    return _navigation_result(view.CurrentShowPosition, view.State)
 
 
 @tool(
@@ -213,7 +244,16 @@ def slideshow_goto(params: SlideShowGotoInput) -> JsonObject:
 )
 def slideshow_get_status(params: DocumentInput) -> JsonObject:
     """Read the selected presentation's show state."""
-    window = _show_window(required=False)
+    presentation = _show_presentation()
+    if capabilities_for(presentation).backend == "js":
+        status = menu_slideshow(presentation, "status")
+        if status["running"]:
+            state = status["state"]
+            status["state_name"] = SLIDESHOW_STATE_NAMES.get(
+                state, f"unknown({state})"
+            )
+        return status
+    window = _show_window(presentation, required=False)
     if window is None:
         return {"running": False}
     view = window.View

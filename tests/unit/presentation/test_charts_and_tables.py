@@ -1,15 +1,21 @@
 """Data safety and resource ownership tests for presentation tables/charts."""
 
+from contextlib import nullcontext
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock
+from xml.etree.ElementTree import fromstring
+from zipfile import ZipFile
 
 import pytest
 from pydantic import ValidationError
 
-from wps_mcp.errors import NativeError
+from wps_mcp.errors import NativeError, UnknownOutcomeError
 from wps_mcp.models import JsonObject
+from wps_mcp.native.javascript import JsObject
 from wps_mcp.native.rpc import RpcObject
 from wps_mcp.presentation import access, charts, tables
+from wps_mcp.presentation.snapshot import NAMESPACES, ShapeSnapshot
 
 
 @pytest.fixture
@@ -30,9 +36,8 @@ def chart_environment(
     session = Mock()
     monkeypatch.setattr(charts, "get_session", lambda component: session)
     session.get_document.return_value.Slides.Count = 1
-    monkeypatch.setattr(access, "get_session", lambda component: session)
     monkeypatch.setattr(
-        access, "resolve_shape", lambda slide, identifier: shape
+        charts, "resolve_shape", lambda slide, identifier: shape
     )
     return chart, workbook, worksheet
 
@@ -261,7 +266,9 @@ def test_rpc_chart_read_does_not_request_an_unavailable_workbook(
 ) -> None:
     chart = Mock(spec=RpcObject)
     shape = SimpleNamespace(Name="Chart 1", Chart=chart)
-    monkeypatch.setattr(charts, "_get_chart_shape", Mock(return_value=shape))
+    monkeypatch.setattr(
+        charts, "_resolve_chart", Mock(return_value=(Mock(), Mock(), shape))
+    )
     reader = Mock(return_value=(["A"], [{"name": "Sales", "values": [7.0]}]))
     workbook = Mock(side_effect=AssertionError("Workbook must not be queried"))
     monkeypatch.setattr(charts, "_read_external_chart", reader)
@@ -272,6 +279,90 @@ def test_rpc_chart_read_does_not_request_an_unavailable_workbook(
     assert result["categories"] == ["A"]
     assert result["series"] == [{"name": "Sales", "values": [7.0]}]
     workbook.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("bar_order", "expected_names"),
+    [(0, [" Cached ", "Literal", None]), (1, [])],
+)
+def test_chart_snapshot_names_follow_plot_order_and_missing_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    bar_order: int,
+    expected_names: list[str | None],
+) -> None:
+    shape_element = fromstring(
+        f"""<frame xmlns:a="{NAMESPACES["a"]}" xmlns:c="{NAMESPACES["c"]}"
+                   xmlns:r="{NAMESPACES["r"]}">
+            <a:graphic><a:graphicData>
+                <c:chart r:id="rId9"/>
+            </a:graphicData></a:graphic>
+        </frame>"""
+    )
+    with ZipFile(BytesIO(), mode="w") as package:
+        package.writestr(
+            "ppt/slides/_rels/slide2.xml.rels",
+            f"""<Relationships xmlns="{NAMESPACES["pr"]}">
+                <Relationship Id="rId9" Target="../charts/chart7.xml"/>
+            </Relationships>""",
+        )
+        package.writestr(
+            "ppt/charts/chart7.xml",
+            f"""<chartSpace xmlns="{NAMESPACES["c"]}"><chart><plotArea>
+                <lineChart>
+                    <ser><order val="1"/><tx><v>Literal</v></tx></ser>
+                </lineChart>
+                <barChart>
+                    <ser>
+                        <order val="{bar_order}"/>
+                        <tx><strRef><strCache>
+                            <pt idx="0"><v> Cached </v></pt>
+                        </strCache></strRef></tx>
+                    </ser>
+                    <ser>
+                        <order val="2"/>
+                        <tx><strRef><f>Sheet1!D1</f></strRef></tx>
+                    </ser>
+                </barChart>
+            </plotArea></chart></chartSpace>""",
+        )
+        snapshot = ShapeSnapshot(
+            package, "ppt/slides/slide2.xml", shape_element, ()
+        )
+        monkeypatch.setattr(
+            charts, "shape_snapshot", Mock(return_value=nullcontext(snapshot))
+        )
+        names = charts._read_series_names(Mock(), Mock(), Mock())
+        assert names == expected_names
+
+
+def test_chart_snapshot_refusal_preserves_values_but_lost_reply_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chart = Mock(spec=JsObject)
+    shape = Mock(Chart=chart, Name="Chart 1")
+    monkeypatch.setattr(
+        charts, "_resolve_chart", Mock(return_value=(Mock(), Mock(), shape))
+    )
+    series = [{"name": None, "values": [1.0]}]
+    monkeypatch.setattr(
+        charts, "_read_chart_series", Mock(return_value=(["A"], series))
+    )
+    monkeypatch.setattr(
+        charts,
+        "shape_snapshot",
+        Mock(
+            side_effect=[
+                NativeError("copy refused"),
+                UnknownOutcomeError("lost reply"),
+            ]
+        ),
+    )
+    params = charts.GetChartDataInput(slide_index=1, shape_name_or_index=1)
+    data = charts.get_chart_data(params)
+    assert data["series"] == series and data["categories"] == ["A"]
+    assert "copy refused" in data["warnings"][0]
+    with pytest.raises(UnknownOutcomeError, match="lost reply"):
+        charts.get_chart_data(params)
 
 
 def test_rpc_chart_add_verifies_series_without_owning_the_data_editor(

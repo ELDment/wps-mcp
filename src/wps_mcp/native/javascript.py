@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from wps_mcp.errors import NativeError
 from wps_mcp.native.components import SPECS
+from wps_mcp.native.playback import SLIDESHOW_SCRIPT
 
 if TYPE_CHECKING:
     from wps_mcp.models import Component
@@ -231,6 +232,9 @@ try {
     var state=globalThis[key];
     if(!state) return {kind:'expired'};
     var object=resolve(input.id), name=input.name;
+    if (command === 'slideshow') {
+        return { kind: 'value', value: controlSlideShow(app, object, input) };
+    }
     if(command==='get') {
         if(!(name in object)) return {kind:'missing',name:name};
         var recipe=(documentGetters[state.collection]||[]).includes(name)
@@ -386,9 +390,12 @@ class ObjectBridge:
             raise JsError(command, data.get("name", ""), error) from error
 
     def _send(self, command: str, data: dict[str, Any]) -> Any:
+        script = BRIDGE
+        if command == "slideshow":
+            script = SLIDESHOW_SCRIPT + BRIDGE
         reply = self.driver.execute(
             self.component,
-            BRIDGE,
+            script,
             [self.key, command, data],
             socket_path=self._socket_path,
         )

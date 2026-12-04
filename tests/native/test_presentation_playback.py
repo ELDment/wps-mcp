@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -105,34 +104,15 @@ async def history(deck: Deck, directory: Path) -> None:
 
 async def slideshow(deck: Deck, directory: Path) -> None:
     del directory
-    if sys.platform == "darwin":
-        before = await deck.call("slides", "list", document=deck.identity)
-        options: dict[str, Any]
-        for operation, options in (
-            (
-                "start",
-                {"show_type": "window", "start_slide": 1, "end_slide": 1},
-            ),
-            ("status", {}),
-            ("next", {}),
-            ("previous", {}),
-            ("goto", {"slide_index": 1}),
-            ("stop", {}),
-        ):
-            with pytest.raises(
-                ToolError, match="macOS WPS slide show.*unsafe"
-            ):
-                await deck.call(
-                    "slideshow", operation, document=deck.identity, **options
-                )
-            assert (
-                await deck.call("slides", "list", document=deck.identity)
-                == before
-            )
-        return
     await deck.call(
         "slides", "add", document=deck.identity, layout="blank", count=2
     )
+    other_document = None
+    if sys.platform == "darwin":
+        created = await deck.client.call(
+            "wps_documents", "create", component="wpp"
+        )
+        other_document = created["full_name"]
     try:
         await deck.call(
             "slideshow",
@@ -145,6 +125,14 @@ async def slideshow(deck: Deck, directory: Path) -> None:
         assert (
             await deck.call("slideshow", "status", document=deck.identity)
         )["running"]
+        if other_document is not None:
+            status = await deck.call(
+                "slideshow", "status", document=other_document
+            )
+            assert status == {"running": False}
+            await deck.call("slideshow", "stop", document=other_document)
+            with pytest.raises(ToolError, match="No slide show"):
+                await deck.call("slideshow", "next", document=other_document)
         assert (await deck.call("slideshow", "next", document=deck.identity))[
             "current_slide"
         ] == 2
@@ -161,6 +149,25 @@ async def slideshow(deck: Deck, directory: Path) -> None:
     assert not (
         await deck.call("slideshow", "status", document=deck.identity)
     )["running"]
+    if sys.platform == "darwin":
+        try:
+            started = await deck.call(
+                "slideshow",
+                "start",
+                document=deck.identity,
+                show_type="window",
+                start_slide=2,
+                end_slide=3,
+                loop=True,
+            )
+            assert started["current_slide"] == 1
+            for expected_position in (2, 1):
+                advanced = await deck.call(
+                    "slideshow", "next", document=deck.identity
+                )
+                assert advanced["current_slide"] == expected_position
+        finally:
+            await deck.call("slideshow", "stop", document=deck.identity)
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,8 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Literal
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 
 from pydantic import Field, model_validator
 
@@ -16,8 +18,15 @@ from wps_mcp.models import InputModel, JsonObject, NativeObject
 from wps_mcp.native.objects import capabilities_for, read_collection
 from wps_mcp.native.runtime import get_session
 from wps_mcp.native.state import temporary_attributes
-from wps_mcp.presentation.access import get_shape
+from wps_mcp.presentation.shapes.lookup import resolve_shape
 from wps_mcp.presentation.shapes.models import ShapeInput
+from wps_mcp.presentation.snapshot import (
+    NAMESPACES,
+    RELATIONSHIP_ID,
+    read_xml,
+    resolve_related_part,
+    shape_snapshot,
+)
 from wps_mcp.presentation.target import SlideTargetInput
 from wps_mcp.protocol.definitions import tool
 
@@ -256,11 +265,21 @@ def _resolve_chart_type(chart_type: str | int) -> int:
     return CHART_TYPES[key]
 
 
-def _get_chart_shape(params: ChartInput) -> NativeObject:
+def _resolve_chart(
+    params: ChartInput,
+) -> tuple[NativeObject, NativeObject, NativeObject]:
     """Resolve the selected document, slide and required chart shape."""
-    shape = get_shape(params)
+    presentation = get_session("wpp").get_document(params.document)
+    slide = params.resolve_slide(presentation, check_bounds=True)
+    shape = resolve_shape(slide, params.shape_name_or_index)
     if not shape.HasChart:
         raise ValueError(f"Shape '{shape.Name}' is not a chart")
+    return presentation, slide, shape
+
+
+def _get_chart_shape(params: ChartInput) -> NativeObject:
+    """Resolve the selected chart shape."""
+    _, _, shape = _resolve_chart(params)
     return shape
 
 
@@ -364,6 +383,45 @@ def _read_external_chart(
             if error.hresult != -2147483639 or time.monotonic() >= deadline:
                 raise
             time.sleep(0.05)
+
+
+def _read_series_names(
+    presentation: NativeObject,
+    slide: NativeObject,
+    shape: NativeObject,
+) -> list[str | None]:
+    """Read series names from the chart cache in plot order."""
+    with shape_snapshot(presentation, slide, shape) as snapshot:
+        reference = snapshot.element.find(
+            "a:graphic/a:graphicData/c:chart", NAMESPACES
+        )
+        if reference is None:
+            return []
+        relationship_id = reference.get(RELATIONSHIP_ID)
+        if not relationship_id:
+            return []
+        chart_part = resolve_related_part(
+            snapshot.package, snapshot.slide_part, relationship_id
+        )
+        chart = read_xml(snapshot.package, chart_part)
+
+    # Combination charts can store series in a different order than plotted.
+    names_by_order: dict[int, str | None] = {}
+    for series in chart.findall("c:chart/c:plotArea/*/c:ser", NAMESPACES):
+        order = series.find("c:order", NAMESPACES)
+        if order is None or not order.get("val", "").isdecimal():
+            return []
+        plot_order = int(order.attrib["val"])
+        if plot_order in names_by_order:
+            return []
+        name = series.findtext("c:tx/c:v", namespaces=NAMESPACES)
+        if name is None:
+            name = series.findtext(
+                "c:tx/c:strRef/c:strCache/c:pt[@idx='0']/c:v",
+                namespaces=NAMESPACES,
+            )
+        names_by_order[plot_order] = name
+    return [names_by_order[order] for order in sorted(names_by_order)]
 
 
 @tool(
@@ -474,24 +532,45 @@ def get_chart_data(params: GetChartDataInput) -> JsonObject:
 
     Returns the category labels and all series (name + values). Identify
     the chart by shape name or 1-based shape index. Linux may open the data
-    editor. macOS reads cached labels and returns null for series names;
-    new chart labels may be empty until WPS initializes them.
+    editor. macOS reads names from the current chart snapshot. Uncached
+    names are null and new chart category labels may be empty.
     """
-    shape = _get_chart_shape(params)
+    presentation, slide, shape = _resolve_chart(params)
     chart = shape.Chart
-    if capabilities_for(chart).allows("chart_workbook"):
+    warnings: list[str] = []
+    capabilities = capabilities_for(chart)
+    if capabilities.allows("chart_workbook"):
         with chart_workbook(chart):
             categories, series_list = _read_chart_series(chart)
-    elif capabilities_for(chart).allows("chart_activation"):
+    elif capabilities.allows("chart_activation"):
         categories, series_list = _read_external_chart(chart)
     else:
         categories, series_list = _read_chart_series(chart)
-    return {
+        try:
+            names = _read_series_names(presentation, slide, shape)
+        except (
+            AttributeError,
+            BadZipFile,
+            KeyError,
+            NativeError,
+            OSError,
+            ParseError,
+            ValueError,
+        ) as error:
+            warnings.append(f"Could not read chart series names: {error}")
+        else:
+            if len(names) == len(series_list):
+                for series, name in zip(series_list, names, strict=True):
+                    series["name"] = name
+    result: JsonObject = {
         "success": True,
         "shape_name": shape.Name,
         "categories": categories,
         "series": series_list,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 @tool(
